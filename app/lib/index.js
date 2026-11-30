@@ -354,6 +354,12 @@ const STOP_CJK = new Set([
   // A不A 疑问式（「番茄炒蛋要不要放糖」命中过「别只问『要不要做』」那条记忆）：
   // 这类组合是句式骨架，不是词，留着就会把无关条目顶上来。
   '要不', '不要', '会不', '有没', '可不', '该不', '对不', '行不', '好不',
+  // 时间与寒暄（2026-12-01 加）：这些词在记忆正文里到处都是（我写记忆必带日期），
+  // 文档频率落在「中等」区间，会被当成核心词 → 「今天天气怎么样」这种问候
+  // 能刷到 25.8 分直接注入。它们对「该不该召回某条记忆」没有区分度。
+  '今天', '明天', '昨天', '后天', '前天', '刚才', '等会', '稍后', '最近',
+  '什么时候', '怎么样', '看看', '帮我', '是不是', '能不能', '还需', '需要问',
+  '天气', '下雨', '吃什么', '好吃', '好听', '推荐',
 ]);
 
 // 短语加成专用：含这些虚字的中文片段（「才回复」「回复我」「我一句」）跨过了词边界，
@@ -364,7 +370,7 @@ const VIRTUAL_CJK = new Set([
 ]);
 
 // 单字虚词：只影响 query 侧（文档侧仍然保留，否则正文里的「的」会把词切碎）
-const STOP_SINGLE_CJK = new Set([...'的了着过吗呢吧啊哦呀嘛是我你他她它这那和与及或在对把被从让给但而就都也还很太更最再又才个不有没']);
+const STOP_SINGLE_CJK = new Set([...'的了着过吗呢吧啊哦呀嘛是我你他她它这那和与及或在对把被从让给但而就都也还很太更最再又才个不有没怎样天']);
 
 const CJK_RE = /[\u4e00-\u9fa5]+/g;
 const ASCII_RE = /[a-z0-9][a-z0-9_.\-/]{1,}/g;
@@ -438,7 +444,32 @@ export function rank(rows, query, opts = {}) {
   const lenNorm = (dl) => 1 / Math.max(0.35, 1 + LEN_B * (dl / avgLen - 1));
   // 核心 token：按 IDF 降序取前 8 个。长问句里一半 bigram 是「什么/还是」这类噪声，
   // 它们参与 coverage 会让真正对口的那条被稀释。
-  const core = new Set([...q].sort((a, b) => idf(b) - idf(a)).slice(0, Math.min(8, q.length)));
+  // 2026-12-01 修：原来只按 IDF 降序取 8 个，长问句里被罕见的bigram（「三十分钟」「吗而不」）
+  // 占满，真正的主语（「反思」「召回」）因为库里高频、IDF 低，反而排不进去 →
+  // coreHits 永远 1 → 被 minCoreHits=2 全灭 → 日志里每轮 best=0.0（看着像插件死了）。
+  // 改成「词频 × IDF」：同一个词在问句里出现多次就说明它是主语；名额也随问句长度放大。
+  // queryTokens 返回的是 Set，已经去重，所以词频必须回原串上数：
+  // 一个词在同一句话里出现 3 次，它就是这句话的主语。
+  const rawQ = String(query ?? '');
+  const occurrences = (t) => {
+    if (!t) return 1;
+    let n = 0;
+    let i = rawQ.indexOf(t);
+    while (i !== -1) { n += 1; i = rawQ.indexOf(t, i + t.length); }
+    return Math.max(1, n);
+  };
+  // 选「核心词」的正解不是 IDF 最高（那是罕见长尾 bigram，「候会」「三十分」，
+  // 只在一条记忆里出现过，命中它等于没命中），也不是词频（中文问句里主题词通常只出现一次）。
+  // 用「文档频率落在中等区间」：太罕见 = 噪声，太普遍（df 接近全库）= 泛词。
+  // 目标是 N 的 8% 左右，按 log 距离取最近的前 8 个。
+  const targetDf = Math.max(2, N * 0.08);
+  const coreScore = (t) => {
+    let df = 0;
+    for (const d of docs) if (d.toks.has(t)) df += 1;
+    if (df < 2) return Number.NEGATIVE_INFINITY;
+    return -Math.abs(Math.log(df / targetDf));
+  };
+  const core = new Set([...q].sort((a, b) => coreScore(b) - coreScore(a)).slice(0, Math.min(8, q.length)));
 
   // 短语：bigram 会把「召回算法」拆成「召回/回算/算法」，散到别的条目上去。
   // 这里补一层 3–4 字片段，整段出现在正文里就额外加分（上限 3 个，防长句刷分）。

@@ -977,6 +977,8 @@ window.__ModuleLoader__.load({
       const latest = useRef(groups);
       latest.current = groups;
       const openRef = useRef([]);
+      /** groupId → 该组当前占住的行 key 集合（只增不减，见 applyInner）。 */
+      const ownedRef = useRef(new Map());
       const diagRef = useRef('');
       const [, bump] = useState(0);
       const applyRef = useRef(null);
@@ -1007,12 +1009,26 @@ window.__ModuleLoader__.load({
         let hit = 0;
         // 按快照里算出的 keys 逐行折叠（照喵记忆的 applyFoldState），
         // 不用 DOM 顺序猜段：段的边界已经由 turn + 起始行决定了。
+        // 组内 key 「只增不减」：流式期间宿主的 nodes 还没稳定，同一个 key 会
+        // 一会算进这一组、一会算出去（本轮 location 还没写全）。那一行就在
+        // display:none 上来回切，高度跟着上下跳——主人 2026-12-01 报的
+        // 「一会出现在反思条内，一会出现在条外」就是它。所以这一轮还在跑的时候
+        // 只允许往组里加行，等跑完（不再 running）才允许重算/收缩。
+        const owned = ownedRef.current;
         for (const g of list) {
+          const prevOwned = owned.get(g.id);
+          const keySet = new Set(g.keys);
+          if (prevOwned && g.running) for (const k of prevOwned) keySet.add(k);
+          owned.set(g.id, keySet);
           const rows = [];
-          for (const key of g.keys) {
+          for (const key of keySet) {
             const n = g.nodes && g.nodes[key];
             const r = rowOfKey(root, key, n && n.text);
             if (r) rows.push(r);
+          }
+          // 合并进来的旧 key 可能排在前面，按 DOM 实际顺序摆，锚点才落在真正第一行。
+          if (rows.length > 1) {
+            rows.sort((x, y) => ((x.compareDocumentPosition(y) & 4) ? -1 : 1));
           }
           const seed = rowOfKey(root, g.id, g.anchor && g.anchor.text);
           if (seed && rows.indexOf(seed) === -1) rows.unshift(seed);
