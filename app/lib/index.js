@@ -81,7 +81,11 @@ function configOf(raw = {}) {
       // 绝对门槛：2026-11-30 用 158 条真库标定——15 条正例 top1 最低 21.64，
       // 3 条负例最高 7.79，中间是空档，取 10 落在空档里（分数尺度是 BM25+长度归一后
       // 的绝对值，加新特征时这个数要重标；标定方法就是 scripts/eval.mjs 跑正负例分布）。
-      injectMinScore: Number(raw.recall?.injectMinScore ?? 10),
+      injectMinScore: Number(raw.recall?.injectMinScore ?? 5),
+    // 核心词闸：query 里最"重"的那几个 token 至少要命中 2 个，否则就是蹭词面。
+    // 标定依据（166 条真库）：该召回的口语提问 best 8.1~21.5 core≥2，
+    // 噪声（明天会下雨吗 8.02 / 晚上吃什么 4.53 / 这个字怎么读 4.27）全是 core=1 —— 分数分不开，core 能分开。
+    minCoreHits: Number(raw.recall?.minCoreHits ?? 2),
       // 作用域：true=按「全局 + 当前项目」排序（别的项目降权），false=老行为（不分作用域）
       projectScope: raw.recall?.projectScope ?? true,
       // 会话级：本会话写过、被压缩挤掉的记忆回放几条（关掉就不回放）
@@ -346,6 +350,9 @@ const STOP_CJK = new Set([
   '什么', '的话', '一个', '不是', '没有', '还是', '但是', '而且', '这样', '那样', '时候', '东西',
   '地方', '问题', '一下', '怎么', '为什么', '是不是', '有没有', '多少', '哪些', '这里', '那里',
   '好像', '这么', '那么', '只是', '只有', '才有', '一直', '回复', '一句', '两句',
+  // A不A 疑问式（「番茄炒蛋要不要放糖」命中过「别只问『要不要做』」那条记忆）：
+  // 这类组合是句式骨架，不是词，留着就会把无关条目顶上来。
+  '要不', '不要', '会不', '有没', '可不', '该不', '对不', '行不', '好不',
 ]);
 
 // 短语加成专用：含这些虚字的中文片段（「才回复」「回复我」「我一句」）跨过了词边界，
@@ -1289,7 +1296,9 @@ export function apply(ctx, rawConfig = {}) {
             }
             ranked.sort((a, b) => b.score - a.score);
           }
+          const coreGate = Number(cfg.recall.minCoreHits ?? 0);
           let hits = ranked
+            .filter((h) => (coreGate <= 0 || (h.coreHits ?? 0) >= coreGate))
             .filter((h) => h.score >= cfg.recall.injectMinScore)
             .slice(0, cfg.recall.injectTopK);
           // 去重：我们的注入文本里带 `id8` 尾巴，按 id 判重比按正文前 24 字可靠得多
@@ -1313,6 +1322,10 @@ export function apply(ctx, rawConfig = {}) {
             if (picked.length === 0 && cost > cfg.recall.injectBudgetChars * 2) break;
             picked.push(h);
             used += cost;
+          }
+          if (!picked.length && cfg.log) {
+            const top = hits.length ? `${hits[0].score.toFixed(1)} core=${hits[0].coreHits ?? 0}` : '无候选';
+            console.log(`[server-memory] 本轮没召回：q="${q.slice(0, 30)}" 候选 ${ranked.length} best=${best.toFixed(1)} cutoff=${cutoff.toFixed(1)} top=${top}`);
           }
           if (picked.length) {
             marks.recall = picked.length;

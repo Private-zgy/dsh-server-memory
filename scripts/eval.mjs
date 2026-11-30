@@ -36,7 +36,9 @@ const { Store } = await import(join(ROOT, 'app', 'lib', 'db.js'));
 const { rank } = await import(join(ROOT, 'app', 'lib', 'index.js'));
 
 // 与 lib/index.js 默认值保持一致；这里故意写死，避免「改了默认值测试跟着飘」
-const INJECT_MIN = 10;
+const INJECT_MIN = 5;
+// 核心词闸与线上一致：query 最重的 token 至少命中 2 个（见 lib/index.js 的 minCoreHits 注释）
+const MIN_CORE_HITS = 2;
 const REL_CUTOFF = 0.75;
 const TOPK = 8;
 
@@ -50,7 +52,8 @@ if (!rows.length) {
 }
 
 function injected(q) {
-  const hits = rank(rows, q, { topK: TOPK, injectMinScore: INJECT_MIN });
+  const hits = rank(rows, q, { topK: TOPK, injectMinScore: INJECT_MIN })
+    .filter((h) => (h.coreHits ?? 0) >= MIN_CORE_HITS);
   if (!hits.length) return [];
   const cutoff = Math.max(INJECT_MIN, hits[0].score * REL_CUTOFF);
   return hits.filter((h) => h.score >= cutoff);

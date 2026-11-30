@@ -300,8 +300,9 @@ test('工具注册表里 13 个工具都在', () => {
   }
 });
 
-test('配置默认值：门槛 10 / 要点模式 on / 反思阈值 12 / 冷却 30', () => {
-  contains(INDEX_SRC, 'injectMinScore ?? 10', '门槛默认 10');
+test('配置默认值：分数门槛 5 + 核心词闸 2 / 要点模式 on / 反思阈值 12 / 冷却 30', () => {
+  contains(INDEX_SRC, 'injectMinScore ?? 5', '分数门槛默认 5');
+  contains(INDEX_SRC, 'minCoreHits ?? 2', '核心词闸默认 2');
   contains(INDEX_SRC, 'briefMode ?? true', '要点模式默认开');
   contains(INDEX_SRC, 'autoToolSteps ?? 12', '反思阈值 12');
   contains(INDEX_SRC, 'quietMinutes ?? 30', '冷却 30 分钟');
