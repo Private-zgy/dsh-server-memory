@@ -1634,9 +1634,16 @@ export function apply(ctx, rawConfig = {}) {
         return;
       }
       if (scan.text.replace(/\s+/g, '').length < cfg.reflect.minChars) return;
+      // 冷却要跨进程活：lastJudge 是内存 Map，重启就清空，于是「刚反思完 + 重启」
+      // 会立刻再来一次（2026-11-30 实测 23:26 反思过，23:35 重启，23:49 又来一条，
+      // 主人看到的就是两个挨着的折叠条）。所以再拿 state.lastReflectAt 兜一道。
+      const stCool = readState(statePathOf(cfg));
+      const lastAt = Number(stCool.lastReflectAt ?? 0);
+      const cooledAt = Number.isFinite(lastAt) && lastAt > 1e12 ? lastAt : 0;
       const prev = lastJudge.get(key);
-      if (prev && Date.now() - prev.at < cfg.reflect.quietMinutes * 60000) {
-        if (cfg.log) console.log(`[server-memory] 冷却中（${cfg.reflect.quietMinutes} 分钟内不反思），跳过`);
+      const prevAt = Math.max(prev && Number(prev.at) ? Number(prev.at) : 0, cooledAt);
+      if (prevAt && Date.now() - prevAt < cfg.reflect.quietMinutes * 60000) {
+        if (cfg.log) console.log(`[server-memory] 冷却中（${Math.round((Date.now() - prevAt) / 60000)} / ${cfg.reflect.quietMinutes} 分钟），跳过`);
         return;
       }
       // 轮次间隔：同一个会话里不能连着几轮反复反思。
