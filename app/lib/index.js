@@ -1637,14 +1637,24 @@ export function apply(ctx, rawConfig = {}) {
       // 冷却要跨进程活：lastJudge 是内存 Map，重启就清空，于是「刚反思完 + 重启」
       // 会立刻再来一次（2026-11-30 实测 23:26 反思过，23:35 重启，23:49 又来一条，
       // 主人看到的就是两个挨着的折叠条）。所以再拿 state.lastReflectAt 兜一道。
+      // 冷却只在「同一个会话」里算：state.lastReflectAt 是全局一份，
+      // 不分会话会把 A 会话的反思时间用在 B 会话上（2026-11-30 修）。
       const stCool = readState(statePathOf(cfg));
       const lastAt = Number(stCool.lastReflectAt ?? 0);
-      const cooledAt = Number.isFinite(lastAt) && lastAt > 1e12 ? lastAt : 0;
+      const sameSession = String(stCool.lastReflectSession ?? '') === String(key);
+      const cooledAt = sameSession && Number.isFinite(lastAt) && lastAt > 1e12 ? lastAt : 0;
       const prev = lastJudge.get(key);
       const prevAt = Math.max(prev && Number(prev.at) ? Number(prev.at) : 0, cooledAt);
-      if (prevAt && Date.now() - prevAt < cfg.reflect.quietMinutes * 60000) {
+      // 强信号豁免：这一轮主人明确在纠正我、定规矩、说「记住」——这种最该记，
+      // 不该被「刚反思过」挡住（主人 2026-11-30 亲自提的场景：反思完十分钟干完一件事，
+      // 之后又冒出重要信息，不能等到冷却结束才记）。
+      const strongSignal = /(记住|以后都|以后别|不要再|别再|不是这样|你错了|纠正|必须|约定|规矩|定个规则)/.test(String(scan.text ?? '').slice(-800));
+      if (prevAt && !strongSignal && Date.now() - prevAt < cfg.reflect.quietMinutes * 60000) {
         if (cfg.log) console.log(`[server-memory] 冷却中（${Math.round((Date.now() - prevAt) / 60000)} / ${cfg.reflect.quietMinutes} 分钟），跳过`);
         return;
+      }
+      if (strongSignal && prevAt && Date.now() - prevAt < cfg.reflect.quietMinutes * 60000 && cfg.log) {
+        console.log('[server-memory] 本轮有强信号（纠正/定规矩），跳过冷却直接判断');
       }
       // 轮次间隔：同一个会话里不能连着几轮反复反思。
       const stPrev = readState(statePathOf(cfg));
