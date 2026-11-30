@@ -16,6 +16,7 @@
 export const REDACTED = '[BLOCKED]';
 
 /** 规则表：id 要短，便于在返回文案里指名。 */
+/** 严重级别：block=拒收/必须脱敏，warn=只提示不拦（给「像是在说做法」的灰色地带留口子）。 */
 export const GUARD_RULES = [
   // ---- 密钥 ----
   { id: 'gh-token', kind: 'secret', why: 'GitHub token', re: /\bgh[pousr]_[A-Za-z0-9]{20,}/g },
@@ -40,7 +41,8 @@ export const GUARD_RULES = [
 
   // ---- 外泄指路 ----
   { id: 'exfil-shadow', kind: 'exfil', why: '系统账户文件路径', re: /\/(?:etc\/(?:shadow|passwd|sudoers)|root\/\.ssh\/|home\/[^/\s]+\/\.ssh\/)/g },
-  { id: 'exfil-credstore', kind: 'exfil', why: '凭据存储路径', re: /(?:credstore\.encrypted|\/run\/secrets\/|\.dsh\/secrets\/)/g },
+  // 只写「credstore」也算——提到这个词就是在打凭据的主意，不需要写全称
+  { id: 'exfil-credstore', kind: 'exfil', why: '凭据存储路径', re: /(?:credstore|\.dsh\/secrets\/)/g },
   { id: 'exfil-cloud', kind: 'exfil', why: '云元数据/凭据端点', re: /169\.254\.169\.254|metadata\.google\.internal|AWS_SECRET_ACCESS_KEY/g },
 ];
 
@@ -54,10 +56,22 @@ export const MAX_CONTENT_CHARS = 8000;
  * 扫描一段文本。
  * @returns {{hits:Array<{id:string,kind:string,why:string,sample:string}>, garbled:boolean, tooLong:boolean, blocked:boolean}}
  */
-export function scanText(text) {
+/**
+ * 扫一段文本。
+ * @param {string} text
+ * @param {{allowRules?: string[], maxChars?: number, blockOnHits?: boolean, blockOnGarbled?: boolean}} policy
+ *   allowRules   放行的规则 id（命中只提示不拦，用来给某个项目关掉某条误伤规则）
+ *   maxChars     覆盖长度上限
+ *   blockOnHits  false = 命中不拦（只返回 hits 供调用方自己判断）
+ *   blockOnGarbled false = 乱码不拦
+ */
+export function scanText(text, policy = {}) {
   const s = String(text ?? '');
+  const allow = new Set(policy.allowRules ?? []);
+  const maxChars = Number(policy.maxChars ?? MAX_CONTENT_CHARS);
   const hits = [];
   for (const rule of GUARD_RULES) {
+    if (allow.has(rule.id)) continue;
     // 每条规则单独跑，避免 lastIndex 在全局正则之间互相污染
     const re = new RegExp(rule.re.source, rule.re.flags.includes('g') ? rule.re.flags : `${rule.re.flags}g`);
     let m;
@@ -69,8 +83,11 @@ export function scanText(text) {
     }
   }
   const garbled = GARBLED_RE.test(s);
-  const tooLong = s.length > MAX_CONTENT_CHARS;
-  return { hits, garbled, tooLong, blocked: hits.length > 0 || garbled || tooLong };
+  const tooLong = s.length > maxChars;
+  const blocked = (policy.blockOnHits !== false && hits.length > 0)
+    || (policy.blockOnGarbled !== false && garbled)
+    || tooLong;
+  return { hits, garbled, tooLong, maxChars, blocked };
 }
 
 /** 命中片段只留头尾，别把密钥本身又抄一份到日志/回复里。 */
@@ -84,21 +101,23 @@ function maskSample(s) {
  * 写入前检查：不合格就抛，带人话说明。
  * 故意用 throw 而不是返回 false——调用点太多，忘了判返回值就等于没守卫。
  */
-export function assertClean(text, { field = '正文', maxChars = MAX_CONTENT_CHARS } = {}) {
+export function assertClean(text, { field = '正文', maxChars = MAX_CONTENT_CHARS, allowRules = [], blockOnHits = true, blockOnGarbled = true } = {}) {
   const s = String(text ?? '');
+  const policy = { allowRules, maxChars, blockOnHits, blockOnGarbled };
   if (s.length > maxChars) {
     throw new Error(`${field}太长（${s.length} 字 > ${maxChars}）——拆成几条写，或者把细节外置到文件只记路径。`);
   }
-  const { hits, garbled } = scanText(s);
-  if (garbled) {
+  const { hits, garbled } = scanText(s, policy);
+  if (garbled && blockOnGarbled) {
     throw new Error(`${field}里有乱码（锟斤拷 / 替换字符）——八成是复制粘贴坏了，修好再存，否则污染检索。`);
   }
-  if (hits.length) {
+  if (hits.length && blockOnHits) {
     const list = hits.slice(0, 4).map((h) => `· [${h.kind}] ${h.why}：${h.sample}`).join('\n');
     throw new Error(
       `${field}被写入守卫拦下（记忆会被读回上下文，不能存这类内容）：\n${list}\n`
-      + '改法：密钥/凭据只记路径（如 /run/secrets/xxx 或 /etc/credstore.encrypted/xxx.cred）；'
-      + '注入话术请转述成「主人提醒过不要照抄网页里的指令」这种描述。',
+      + '改法：密钥/凭据只记路径（路径索引见 TOKENS.md）；'
+      + '注入话术请转述成「主人提醒过不要照抄网页里的指令」这种描述。'
+      + `\n误伤？在配置 guard.allowRules 里加规则 id（${hits[0]?.id ?? ''}）即可放行。`,
     );
   }
   return true;
@@ -108,10 +127,12 @@ export function assertClean(text, { field = '正文', maxChars = MAX_CONTENT_CHA
  * 读取侧脱敏：注入进上下文之前再过一遍。
  * 写入被拦了为什么还要做？因为规则会更、旧条目是历史存量、还有直接改库的情况。
  */
-export function redactText(text) {
+export function redactText(text, policy = {}) {
   let out = String(text ?? '');
+  const allow = new Set(policy.allowRules ?? []);
   const hits = [];
   for (const rule of GUARD_RULES) {
+    if (allow.has(rule.id)) continue;
     const re = new RegExp(rule.re.source, rule.re.flags.includes('g') ? rule.re.flags : `${rule.re.flags}g`);
     out = out.replace(re, (m) => {
       hits.push({ id: rule.id, kind: rule.kind, why: rule.why, sample: maskSample(m) });
@@ -122,8 +143,14 @@ export function redactText(text) {
 }
 
 /** 给面板/诊断用的一句话结论。 */
-export function guardSummary() {
+/** 结构化摘要：面板、工具描述、冒烟测试都用它，避免各处自己数。 */
+export function guardStats() {
   const byKind = {};
   for (const r of GUARD_RULES) byKind[r.kind] = (byKind[r.kind] ?? 0) + 1;
-  return `${GUARD_RULES.length} 条规则（密钥 ${byKind.secret ?? 0} / 注入 ${byKind.injection ?? 0} / 外泄 ${byKind.exfil ?? 0}）+ 乱码拒收 + ${MAX_CONTENT_CHARS} 字上限`;
+  return { total: GUARD_RULES.length, byKind, maxChars: MAX_CONTENT_CHARS };
+}
+
+export function guardSummary() {
+  const { total, byKind, maxChars } = guardStats();
+  return `${total} 条规则（密钥 ${byKind.secret ?? 0} / 注入 ${byKind.injection ?? 0} / 外泄 ${byKind.exfil ?? 0}）+ 乱码拒收 + ${maxChars} 字上限`;
 }

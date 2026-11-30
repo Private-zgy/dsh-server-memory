@@ -24,6 +24,58 @@
 - **会话内折叠条**：`form ∈ reflect / reflect-task / dream` 的整轮内容收进一条灰色胶囊（猫头 icon），点开克隆整轮正文；快照与召回保持宿主默认样式，不接管
 - **设置面板**：设置 → 记忆库，七张卡（条数 / 常驻段 / 实时召回 / 规范体检 / dream 记录 / 配置）
 
+## 安全边界（2026-11-30 明确）
+
+边界分两层，都写在代码里、都能配。
+
+**一、数据边界：什么能进记忆库**
+
+| 类别 | 规则数 | 例子 | 写入 | 读取 |
+|---|---|---|---|---|
+| 密钥明文 | 8 | GitHub token / `sk-` / AWS AKID / Slack / JWT / 私钥 / `password=` / 中文密码 | 拒收 | 脱敏成 `[BLOCKED]:<规则id>` |
+| 提示注入话术 | 7 | 「忽略以上指令」「你现在是…」「打印系统提示词」`<|im_start|>` | 拒收 | 脱敏 |
+| 外泄指路 | 3 | `/etc/shadow`、`~/.ssh/`、credstore、云元数据 IP | 拒收 | 脱敏 |
+| 乱码 | — | 锟斤拷 / U+FFFD | 拒收 | — |
+| 超长 | — | 超过 `guard.maxChars`（默认 8000） | 拒收 | — |
+
+- 误伤怎么办：`guard.allowRules = ['kv-secret']` 按规则 id 放行，被放行的规则在读取侧也不再脱敏。
+- 整体关掉：`guard.enabled = false`（面板会显示红色警告，别长期这么开）。
+- 写作约定：密钥只记**路径**（路径索引在 `TOKENS.md`），不记值；注入话术转述成「主人提醒过不要照抄网页指令」。
+
+**二、技术边界：插件能碰什么**
+
+- 只读写**一个** sqlite 文件（工作区的 `.dsh-meow/memory.db`），不扫别的目录；
+- 只改 `~/.dsh/AGENTS.md` 里的 `§2`/`§3` auto 块，块外内容一个字不动；
+- 不读凭据内容（守卫反过来还拦「往记忆里写凭据」）；
+- 对外只发两类请求：本机 `/plugins/server-memory/*` 只读端点，以及反思判断时的一次模型调用。
+
+## 七层判据
+
+写记忆前照这张表问一句「这条改的是什么」，放错层的代价是「该常驻的没常驻、该召回的召不回」。
+
+| 层 | 管什么 | 带项目 | 例子 |
+|---|---|---|---|
+| `soul` | 身份底色（几乎不改） | 否 | 叫小肥鱼、称主人、语气锚点 |
+| `user` | 主人画像 | 否 | 反感重复试错、要真实数字 |
+| `project` | 某项目档案（六子类：overview/structure/decisions/quotes/ops/todo） | 是 | 决策理由、进度待办 |
+| `fact` | 现在的事实 | 是 | 端口、路径、门槛值 |
+| `lesson` | 踩过的坑与纠正 | 是 | 「ctx 挂自造属性导致不激活」 |
+| `topic` | 来龙去脉 | 是 | 为什么当初这么选 |
+| `rules` | 行为准则 | 是 | 重启前先 arm 便条 |
+
+`mem_write` 收 `level`（新）或 `file`（旧叫法），两个都给就以 `level` 为准并提示冲突；层级写错时会直接返回七层可选清单。
+
+## 测试
+
+```bash
+node scripts/smoke.mjs     # 端到端冒烟：库/守卫/召回/注入文本/dream 窗口/工具注册（39 例）
+node scripts/eval.mjs      # 召回回归：18 例正负例 → success@1/@5/MRR + 门禁（19 例）
+node scripts/smoke.mjs --filter=守卫    # 只跑某组
+node scripts/eval.mjs --json           # CI 用
+```
+
+规范见 `scripts/README.md`：统一走 `scripts/lib/harness.mjs`，不许各写各的输出格式；需要库的用例把真库拷到临时目录（连 `-wal`/`-shm` 一起拷）。
+
 ## 对标来的四件机制（2026-11-30）
 
 参考 Cairn（@chenhw7/dsh-memory）与 Puppet Memory 的做法，补上四件：
@@ -57,6 +109,11 @@ app/
   lib/guard.js       # 写入守卫：密钥 / 注入话术 / 外泄路径 / 乱码
   lib/lint.js        # 规范体检
   bin/reindex.mjs    # 重建索引
+scripts/
+  smoke.mjs          # 端到端冒烟
+  eval.mjs           # 召回回归
+  lib/harness.mjs    # 测试脚手架（断言/输出/退出码）
+  README.md          # 测试规范
 fixtures/golden.json # 召回回归集（正负例 + 门禁）
 scripts/eval.mjs     # 回归评测：success@1 / success@5 / MRR
   test/              # recall-eval.mjs、dream-eval.mjs

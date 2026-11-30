@@ -10,7 +10,8 @@
 // 面板只是「看」。所以路由被扫描器打到最坏情况也只是读到库里的东西。
 
 import { existsSync, statSync } from 'node:fs';
-import { Store, LEVELS, parseKeywords } from './db.js';
+import { Store, LEVELS, parseKeywords, levelTable } from './db.js';
+import { guardStats, GUARD_RULES } from './guard.js';
 import { agentsPathOf, dbPathFor } from './paths.js';
 import { residentStats, readAgents, findSection } from './agents.js';
 import { describe as describeConfig, saveOverlay, applyOverlay, overlayPathOf } from './config-store.js';
@@ -119,7 +120,7 @@ export function registerApi(ctx, { cfg, rank, log = () => {}, cfgCache = { mtime
       const total = counts
         ? Object.values(counts).reduce((a, m) => a + Object.values(m).reduce((x, y) => x + y, 0), 0)
         : 0;
-      return { ...w, counts, total, projects, projectCounts };
+      return { ...w, counts, total, projects, projectCounts, levels: levelTable() };
     });
 
     const agentsPath = agentsPathOf(cfg);
@@ -156,6 +157,16 @@ export function registerApi(ctx, { cfg, rank, log = () => {}, cfgCache = { mtime
       workspaces: targets,
       target,
       levels: LEVELS,
+      // 安全边界：守卫规则口径（面板「安全边界」卡直接读这里，别在前端重数）
+      guard: (() => {
+        const g = guardStats();
+        return {
+          ...g,
+          rules: GUARD_RULES.map((r) => ({ id: r.id, kind: r.kind, why: r.why })),
+          enabled: cfg?.guard?.enabled !== false,
+          allowRules: cfg?.guard?.allowRules ?? [],
+        };
+      })(),
       dream,
       dreamLegacy,
       recent,
@@ -224,6 +235,16 @@ export function registerApi(ctx, { cfg, rank, log = () => {}, cfgCache = { mtime
       session: want || null,
       entry,
       total,
+      // 安全边界：守卫规则口径（面板「守卫」卡直接读这里，别在前端重数）
+      guard: (() => {
+        const g = guardStats();
+        return {
+          ...g,
+          rules: GUARD_RULES.map((r) => ({ id: r.id, kind: r.kind, why: r.why })),
+          enabled: cfg?.guard?.enabled !== false,
+          allowRules: cfg?.guard?.allowRules ?? [],
+        };
+      })(),
       dbPath,
       workspace: target.workspace ?? '',
       live: !!rt,

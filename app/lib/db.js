@@ -5,6 +5,59 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, statSync } from 'node:fs';
 
 export const LEVELS = ['soul', 'user', 'project', 'fact', 'lesson', 'topic', 'rules'];
+
+/**
+ * 七层的归属判据（与 meow 原 schema 一致，不改列）。
+ * 写记忆前先照这张表问一句「这条改的是我怎么做 / 主人是谁 / 现在什么样 / 过去发生过什么」，
+ * 放错层的代价是：该常驻的没常驻、该召回的召不回。
+ */
+export const LEVEL_META = {
+  soul: {
+    label: '身份底色', purpose: '我是谁、语气根（几乎不改）',
+    project: false, sub: [], example: '叫小肥鱼、称主人、先结论后细节的语气锚点',
+  },
+  user: {
+    label: '主人画像', purpose: '他喜欢什么、反感什么、会怎么提要求',
+    project: false, sub: [], example: '反感重复试错、要真实数字、界面上手就能懂',
+  },
+  project: {
+    label: '项目档案', purpose: '某个项目的来龙去脉与进度',
+    project: true,
+    sub: ['overview', 'structure', 'decisions', 'quotes', 'ops', 'todo'],
+    example: 'overview 是什么 / decisions 为什么这么定 / todo 还没做什么',
+  },
+  fact: {
+    label: '现在的事实', purpose: '端口、路径、配置值、当前形态',
+    project: true, sub: [], example: '折叠条 704px、门槛 10、反思阈值 12 步',
+  },
+  lesson: {
+    label: '踩过的坑', purpose: '错误、纠正、以及最后怎么解决的（corrected 标记）',
+    project: true, sub: [], example: 'ctx 挂自造属性导致整插件不激活',
+  },
+  topic: {
+    label: '来龙去脉', purpose: '决策理由、历史脉络（为什么当初这么选）',
+    project: true, sub: [], example: '为什么反思改双通道、为什么不用向量库',
+  },
+  rules: {
+    label: '行为准则', purpose: '以后该怎么做（可执行、可检查）',
+    project: true, sub: [], example: '重启前先 arm 便条；改插件先读参考实现',
+  },
+};
+
+/** 某层的一句话说明，给工具描述和报错用。 */
+export function levelHint(level) {
+  const m = LEVEL_META[level];
+  if (!m) return `未知层级（可选：${LEVELS.join(' / ')}）`;
+  return `${level}＝${m.label}：${m.purpose}${m.sub.length ? `（子类 ${m.sub.join('/')}）` : ''}`;
+}
+
+/** 七层总览，一行一层，给面板与 mem_audit 用。 */
+export function levelTable() {
+  return LEVELS.map((l) => ({
+    level: l,
+    ...LEVEL_META[l],
+  }));
+}
 export const LEVEL_LABEL = {
   soul: 'soul', user: 'user', project: 'project',
   fact: 'fact', lesson: 'lesson', topic: 'topic', rules: 'rules',

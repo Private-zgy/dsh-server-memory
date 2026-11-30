@@ -350,6 +350,9 @@ window.__ModuleLoader__.load({
         return (stats.workspaces ?? []).find((w) => w.dbPath === ws) ?? stats.target ?? {};
       }, [stats, ws]);
 
+      // 守卫口径来自 /stats 顶层（后端 guardStats()），不在前端重算
+      const guardInfo = stats?.guard ?? null;
+
       if (!stats) {
         return h('div', { style: box },
           h('div', { style: card }, err ? `读不到记忆库：${err}` : '正在读记忆库…'));
@@ -392,6 +395,46 @@ window.__ModuleLoader__.load({
                     opacity: pc.project === '全局' ? 1 : 0.85,
                   },
                 }, `${pc.project === '全局' ? '全局' : pc.project} · ${pc.count}`))))
+            : null),
+        // 七层判据（层级 = 这条记忆该住哪；放错层的代价是「该常驻的没常驻、该召回的召不回」）
+        h('div', { style: { ...card, display: 'flex', flexDirection: 'column', gap: '8px' } },
+          h('div', { style: row },
+            h('span', { style: { fontWeight: 600 } }, '七层判据'),
+            h('span', { style: { ...mono, ...dim } }, '改我怎么做 → rules　改现在什么样 → fact　过去发生过什么 → lesson / topic')),
+          h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+            (cur.levels ?? []).map((lv) => {
+              const n = (cur.counts?.[lv.level] ?? {}).active ?? 0;
+              const all = Object.values(cur.counts?.[lv.level] ?? {}).reduce((x, y) => x + Number(y || 0), 0);
+              return h('div', {
+                key: lv.level,
+                style: { display: 'flex', alignItems: 'baseline', gap: '8px', fontSize: '12px', lineHeight: '1.6' },
+              },
+                h('span', { style: { ...chip(LEVEL_COLOR[lv.level] ?? '#888'), flex: '0 0 auto' } }, LEVEL_LABEL[lv.level] ?? lv.level),
+                h('span', { style: { ...mono, ...dim, flex: '0 0 auto', width: '88px' } }, lv.label),
+                h('span', { style: { flex: '1 1 auto', opacity: 0.85 } }, lv.purpose),
+                h('span', { style: { ...mono, ...dim, flex: '0 0 auto' } }, all ? `${n}/${all}` : '0'));
+            }))),
+        // 安全边界
+        h('div', { style: { ...card, display: 'flex', flexDirection: 'column', gap: '8px' } },
+          h('div', { style: row },
+            h('span', { style: { fontWeight: 600 } }, '安全边界（写入守卫）'),
+            h('span', { style: { ...mono, ...dim } }, guardInfo
+              ? `${guardInfo.total} 条规则 · 密钥 ${guardInfo.byKind?.secret ?? 0} / 注入 ${guardInfo.byKind?.injection ?? 0} / 外泄 ${guardInfo.byKind?.exfil ?? 0} · ${guardInfo.maxChars} 字上限`
+              : '（未取到）')),
+          h('div', { style: { ...mono, ...dim } }, guardInfo?.enabled === false
+            ? '⚠ 守卫已关闭（配置 guard.enabled=false）——记忆写入不再拦密钥与注入话术'
+            : '写入拦：密钥明文 / 提示注入话术 / 外泄路径 / 乱码 / 超长；读取脱敏成 [BLOCKED]。误伤可在配置 guard.allowRules 里按 id 放行。'),
+          (guardInfo?.rules ?? []).length
+            ? h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '4px' } },
+              (guardInfo.rules).map((r) => h('span', {
+                key: r.id,
+                title: r.why,
+                style: {
+                  ...chip(r.kind === 'secret' ? '#f87171' : r.kind === 'injection' ? '#f0b429' : '#60a5fa'),
+                  fontSize: '11px',
+                  opacity: (guardInfo.allowRules ?? []).includes(r.id) ? 0.4 : 0.9,
+                },
+              }, r.id)))
             : null),
         // 常驻段
         h('div', { style: { ...card, display: 'flex', flexDirection: 'column', gap: '8px' } },

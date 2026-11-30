@@ -2,7 +2,7 @@
 // M1：连 .dsh-meow/memory.db（复用 meow schema，不迁移）+ 工具读写 + AGENTS.md 安全写。
 // M2 起叠加：首轮快照、关键词召回、dream、压缩重注入。
 import { existsSync, statSync } from 'node:fs';
-import { Store, LEVELS, parseKeywords, normalizeProject, projectMatches, GLOBAL_PROJECT } from './db.js';
+import { Store, LEVELS, LEVEL_META, levelHint, levelTable, parseKeywords, normalizeProject, projectMatches, GLOBAL_PROJECT } from './db.js';
 import { agentsPathOf, resolveWorkspace, workspaceOf, sessionIdOf, DEFAULTS, fileOk, dbPathFor } from './paths.js';
 import { residentStats, updateResident, readAgents, sectionsOf } from './agents.js';
 import { splitAuto, joinAuto, dropDuplicates, dropInternalDuplicates, renderItems, blockStats, similarity } from './resident.js';
@@ -99,6 +99,15 @@ function configOf(raw = {}) {
       minImportance: Number(raw.resident?.minImportance ?? 3),
       dedupeThreshold: Number(raw.resident?.dedupeThreshold ?? 0.5),
       maxPerLevel: Number(raw.resident?.maxPerLevel ?? 12),
+    },
+    // ---- 安全边界（主人 2026-11-30 22:59 要求「安全边界需要指定」）
+    // 边界是显式的：拦什么写在 lib/guard.js 的规则表里，放行哪条写在 allowRules 里。
+    // 想临时放行某条误伤规则：配置 guard.allowRules = ['kv-secret']。
+    guard: {
+      enabled: raw.guard?.enabled ?? true,
+      maxChars: Number(raw.guard?.maxChars ?? 8000),
+      allowRules: Array.isArray(raw.guard?.allowRules) ? raw.guard.allowRules.map(String) : [],
+      blockOnGarbled: raw.guard?.blockOnGarbled ?? true,
     },
     write: {
       // 自动合并：新建时若库里有够像的条目（同层），直接并进去而不是新增
@@ -346,6 +355,9 @@ const VIRTUAL_CJK = new Set([
   ...'一二三四五六七八九十吗呢吧啊哦呀嘛着过很太更最再又',
 ]);
 
+// 单字虚词：只影响 query 侧（文档侧仍然保留，否则正文里的「的」会把词切碎）
+const STOP_SINGLE_CJK = new Set([...'的了着过吗呢吧啊哦呀嘛是我你他她它这那和与及或在对把被从让给但而就都也还很太更最再又才个不有没']);
+
 const CJK_RE = /[\u4e00-\u9fa5]+/g;
 const ASCII_RE = /[a-z0-9][a-z0-9_.\-/]{1,}/g;
 // 中英/中数混排的交界（「太ai」「渲染390」），bigram 切词会把它切断，这里单独补
@@ -364,11 +376,15 @@ export function queryTokens(text) {
   const s = String(text ?? '').toLowerCase();
   for (const w of s.match(ASCII_RE) ?? []) out.add(w);
   for (const run of s.match(CJK_RE) ?? []) {
-    if (run.length === 1) { out.add(run); continue; } // 单字查询（「币」「帧」）也要能命中
+    // 单字查询（「币」「帧」）要能命中，但单字虚词（的/了/我/你）不能——
+    // 否则「的了是我你」这种纯虚词 query 会在长正文里凑出 5 条命中。
+    if (run.length === 1) { if (!STOP_SINGLE_CJK.has(run)) out.add(run); continue; }
     if (run.length === 2) { if (!STOP_CJK.has(run)) out.add(run); continue; }
     for (let i = 0; i + 2 <= run.length; i += 1) {
       const bg = run.slice(i, i + 2);
-      if (!STOP_CJK.has(bg)) out.add(bg);
+      // 两个字符都是虚字的 bigram（「的了」「是我」）同样是噪声，一起丢
+      const allVirtual = STOP_SINGLE_CJK.has(bg[0]) && STOP_SINGLE_CJK.has(bg[1]);
+      if (!STOP_CJK.has(bg) && !allVirtual) out.add(bg);
     }
   }
   for (const t of mixedTokens(s)) out.add(t);
@@ -615,9 +631,10 @@ export function apply(ctx, rawConfig = {}) {
   // ----------------------------------------------------------- mem_write
   register(defineTool({
     name: 'mem_write',
-    description: '写入记忆库（默认只预演，confirm=true 才落盘）。file 兼容旧叫法：lesson/fact/topic/rules/project/soul/user。',
+    description: '写入记忆库（默认只预演，confirm=true 才落盘）。层级二选一：soul 身份 / user 主人画像 / project 项目档案 / fact 现在的事实 / lesson 踩过的坑 / topic 来龙去脉 / rules 行为准则。',
     parameters: {
-      file: { type: 'string', required: true, description: '层级：lesson/fact/topic/rules/project/soul/user（也认旧名 lessons/facts）' },
+      level: { type: 'string', description: `层级（优先于 file）：${LEVELS.map((l) => levelHint(l)).join('；')}` },
+      file: { type: 'string', description: '层级旧叫法，等同 level（也给就以 level 为准）' },
       content: { type: 'string', required: true, description: '记忆正文' },
       title: { type: 'string', description: '短标题' },
       importance: { type: 'number', description: '重要度 1-4，默认 2' },
@@ -630,12 +647,26 @@ export function apply(ctx, rawConfig = {}) {
     },
     output: TEXT_OUTPUT(),
     async execute(args, exec) {
-      const level = normalizeLevel(args.file);
+      const rawLevel = args.level ?? args.file;
+      if (!rawLevel) return `mem_write: 要给层级。可选——${LEVELS.map((l) => levelHint(l)).join('\n')}`;
+      const level = normalizeLevel(rawLevel);
+      if (args.level && args.file && normalizeLevel(args.file) !== level) {
+        return `mem_write: level=${args.level} 与 file=${args.file} 冲突，以 level 为准（${level}）。`;
+      }
       const { store, dbPath } = storeFor(cfg, exec);
       const content = String(args.content ?? '').trim();
       // 写入守卫：密钥/注入话术/外泄路径一律拦，别让记忆变成注入面。
       // 用返回文本而不是抛错——宿主会把异常包成模板化的工具失败，主人看不清原因。
-      try { assertClean(content, { field: '正文' }); } catch (err) { return String(err?.message ?? err); }
+      if (cfg.guard.enabled !== false) {
+        try {
+          assertClean(content, {
+            field: '正文',
+            maxChars: cfg.guard.maxChars,
+            allowRules: cfg.guard.allowRules,
+            blockOnGarbled: cfg.guard.blockOnGarbled,
+          });
+        } catch (err) { return String(err?.message ?? err); }
+      }
       if (!content) return 'mem_write: content 为空，什么都没做。';
       const keywords = parseKeywords(args.keywords ?? autoKeywords(content));
       const importance = clampInt(args.importance ?? 2, 1, 4);
@@ -886,13 +917,13 @@ export function apply(ctx, rawConfig = {}) {
 
   register(defineTool({
     name: 'mem_remember',
-    description: '写一条记忆到库里（同 mem_write confirm=true）。content/project/importance/keywords 四件套。',
+    description: '写一条记忆到库里（同 mem_write confirm=true）。层级判据：改我怎么做→rules；改现在什么样→fact；改主人是谁→user；过去发生过什么→lesson/topic；某项目档案→project。',
     parameters: {
       content: { type: 'string', required: true, description: '要记住的内容' },
       project: { type: 'string', description: '项目名；不传填「全局」' },
       importance: { type: 'number', description: '1-4' },
       keywords: { type: 'string', description: '逗号分隔；不传自动提取' },
-      level: { type: 'string', description: '默认 fact' },
+      level: { type: 'string', description: `默认 fact。${LEVELS.map((l) => levelHint(l)).join('；')}` },
     },
     output: TEXT_OUTPUT(),
     async execute(args, exec) {
@@ -901,7 +932,16 @@ export function apply(ctx, rawConfig = {}) {
       const content = String(args.content ?? '').trim();
       // 写入守卫：密钥/注入话术/外泄路径一律拦，别让记忆变成注入面。
       // 用返回文本而不是抛错——宿主会把异常包成模板化的工具失败，主人看不清原因。
-      try { assertClean(content, { field: '正文' }); } catch (err) { return String(err?.message ?? err); }
+      if (cfg.guard.enabled !== false) {
+        try {
+          assertClean(content, {
+            field: '正文',
+            maxChars: cfg.guard.maxChars,
+            allowRules: cfg.guard.allowRules,
+            blockOnGarbled: cfg.guard.blockOnGarbled,
+          });
+        } catch (err) { return String(err?.message ?? err); }
+      }
       if (!content) return '记住: content 为空。';
       const keywords = parseKeywords(args.keywords ?? autoKeywords(content));
       if (cfg.write?.autoMerge !== false) {
