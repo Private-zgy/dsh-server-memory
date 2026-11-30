@@ -1387,6 +1387,8 @@ export function apply(ctx, rawConfig = {}) {
           }
           if (picked.length) {
             marks.recall = picked.length;
+            // 成功也要留一行：只有失败打日志时，主人问「召回到底有没有在工作」我答不上来（2026-12-01 踩过）。
+            if (cfg.log) console.log(`[server-memory] 召回 ${picked.length} 条：q="${q.slice(0, 30)}" top=${picked[0].score.toFixed(1)} core=${picked[0].coreHits ?? 0}`);
             out = appendMsg(recallMessage(buildRecallText(picked, {
               brief: cfg.recall.briefMode !== false,
               briefChars: cfg.recall.briefChars,
@@ -1702,7 +1704,9 @@ export function apply(ctx, rawConfig = {}) {
       const stPrev = readState(statePathOf(cfg));
       const curTurn = Number(payload?.turn);
       const prevTurn = Number(stPrev.lastReflectTurn);
-      if (Number.isFinite(curTurn) && Number.isFinite(prevTurn) && curTurn - prevTurn < cfg.reflect.minTurnsBetween) {
+      // `curTurn > prevTurn` 这一条不能省：重启后 turn 计数从头开始，state 里还留着上次的大数，
+      // 差值变成负数（实测「距上次反思只隔 -53 轮」），`< minTurnsBetween` 永真 → 反思永久失效。
+      if (Number.isFinite(curTurn) && Number.isFinite(prevTurn) && curTurn > prevTurn && curTurn - prevTurn < cfg.reflect.minTurnsBetween) {
         if (cfg.log) console.log(`[server-memory] 距上次反思只隔 ${curTurn - prevTurn} 轮（阈值 ${cfg.reflect.minTurnsBetween}），跳过`);
         return;
       }

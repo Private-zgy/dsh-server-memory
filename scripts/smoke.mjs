@@ -341,6 +341,14 @@ test('长问句能真的注入（不是被门槛全挡）', () => {
   assert(got.length > 0, '长问句注入 0 条，召回等于失效');
 });
 
+test('轮次号回退（重启后 turn 从头开始）不拦反思', () => {
+  contains(INDEX_SRC, 'curTurn > prevTurn && curTurn - prevTurn < cfg.reflect.minTurnsBetween', '轮次闸少了 curTurn > prevTurn，重启后会永远跳过');
+});
+
+test('召回成功也要打日志（只打失败的话没法观测插件有没有在工作）', () => {
+  contains(INDEX_SRC, '召回 ${picked.length} 条', '缺成功日志');
+});
+
 test('短问句也能召回（核心词闸随长度放宽到 1）', () => {
   const got = injectedOf('还是会闪烁');
   assert(got.length > 0, '短问句注入 0 条 —— 核心词闸又变回硬性 2 了');
