@@ -105,6 +105,8 @@ export function buildReflectTaskText({ total = 0, levels = {}, lastDream = '', p
       '1. 还漏了什么事实 / 纠正 / 偏好 / 决策理由 → mem_remember；',
       '2. 有哪条旧记忆被这轮否掉或改主意 → mem_update，错的标 archived；',
       '3. 这轮完成或废掉的 todo/topic → 标 stale。',
+      '**只凭当前上下文判断，不要调 mem_recall / mem_search / mem_project 去翻库**——',
+      '翻库要好几步工具，是查漏轮变慢的主因；确实要改某条旧记忆就直接 mem_update。',
       '没有就回「无需记忆」，不要调用任何工具。',
       `—— 库：active ${total} 条（${dist || '空'}）；触发：${since}`,
     ].join('\n');

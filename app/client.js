@@ -544,7 +544,7 @@ window.__ModuleLoader__.load({
 [${SM_ANCHOR_ATTR}][data-open="true"]>button{background:rgba(127,127,127,.12);
  border-color:rgba(127,127,127,.22)}
 [${SM_ANCHOR_ATTR}][data-open="true"]>button::before{opacity:1}
-[${SM_ANCHOR_ATTR}]>[${SM_BODY_ATTR}]{display:none;transition:height .12s ease;width:100%;box-sizing:border-box;
+[${SM_ANCHOR_ATTR}]>[${SM_BODY_ATTR}]{display:none;width:100%;box-sizing:border-box;
  margin:4px 0 8px;padding:10px 14px;
  max-height:70vh;overflow-y:auto;background:rgba(127,127,127,.05);
  border:1px solid rgba(127,127,127,.12);border-radius:12px}
@@ -715,6 +715,23 @@ window.__ModuleLoader__.load({
           if (isAssistant && st === 'running') running = true;
           if (isAssistant && st === 'interrupted') interrupted = true;
         }
+        // 兜底：轮次进行中时 chat.nodes 里可能还没挂上 tool-call 节点（实时木有、
+        // 刷新后重放才有），只靠 countWrites 会算成 0，折叠条就显示「无需记忆」——
+        // 明明这一轮我 mem_update 了好几条。这里再从行文本里认一遍工具名。
+        if (!acc.wrote && !acc.updated) {
+          const names = new Set();
+          for (const k of g.keys) {
+            const n = get(k);
+            if (!n) continue;
+            const t = textOfNode(n);
+            for (const m of t.matchAll(/\bmem_(remember|write|update)\b/g)) names.add(k + ':' + m[1]);
+          }
+          for (const key of names) {
+            const nm = key.slice(key.lastIndexOf(':') + 1);
+            if (nm === 'mem_update') acc.updated += 1;
+            else acc.wrote += 1;
+          }
+        }
         g.wrote = acc.wrote;
         g.updated = acc.updated;
         g.running = running;
@@ -722,7 +739,7 @@ window.__ModuleLoader__.load({
         g.nodes = {};
         for (const k of g.keys) {
           const n = get(k);
-          if (n) g.nodes[k] = { text: textOfNode(n) };
+          if (n) g.nodes[k] = { text: textOfNode(n), kind: String(n.kind || '') };
         }
         groups.push(g);
       }
@@ -842,10 +859,12 @@ window.__ModuleLoader__.load({
         if (hit.el.parentElement === body) hit.el.remove();
         cache.delete(key);
       }
-      // appendChild 对已在体内的节点只是移动、不重建，所以这一步不会引起重绘级抖动。
-      for (const el of order) {
-        if (el.parentElement !== body || el !== body.lastElementChild) body.appendChild(el);
-      }
+      // 顺序已经对就一个 DOM 都别碰。早先是「不是最后一个就 appendChild」，
+      // 结果顺序没变时除末位以外每行都会被移动一次 —— 流式输出下每 80ms 一次全表重排，
+      // 页面肉眼可见地抖。现在先比对顺序，一致就跳过。
+      const seq = Array.from(body.children).filter((el) => !el.hasAttribute('data-sm-hint'));
+      const sameOrder = seq.length === order.length && seq.every((el, i) => el === order[i]);
+      if (!sameOrder) for (const el of order) body.appendChild(el);
       // 有内容了就把「暂未加载」提示撤掉（它不在缓存里，得单独收）
       if (order.length) {
         for (const h of Array.from(body.querySelectorAll('[data-sm-hint]'))) h.remove();
@@ -863,28 +882,28 @@ window.__ModuleLoader__.load({
 
     // 展开态高度只长不塌：内容一变先塌成 0 再撑起来，页面就会抽一下。
     // 只允许「长高到 70vh」，此后内容继续增长在 body 内部滚动，外框一动不动。
+    // 只垫 min-height，不写死 height：写死 height 会让内容每变一次就「先被截断再撑开」，
+    // 视觉上是抽动；min-height 单调增长只是保证不塌，内容变高时浏览器自己长，不用动画。
     function lockBodyHeight(body) {
+      // scrollHeight 是强制同步布局的读法，流式输出下每 80ms 读一次太贵，
+      // 限速到 250ms 一次；min-height 只会越来越大，慢半拍不影响观感。
+      const now = Date.now();
+      const at = Number(body.getAttribute('data-lock-at') || 0);
+      if (at && now - at < 250) return;
+      body.setAttribute('data-lock-at', String(now));
       const cap = Math.round((window.innerHeight || 800) * 0.7);
       const cur = Math.min(cap, body.scrollHeight || 0);
       const locked = Number(body.getAttribute('data-lock-h') || 0);
       if (cur <= locked) return;
-      // 增长限速：流式输出每 80ms 就会把内容推长一点，不加闸的话整块高度 3 秒涨 30 次，
-      // 看着像在喘气。300ms 内只允许涨一次，最后一次会因为内容停下而被追平。
-      const at = Number(body.getAttribute('data-lock-at') || 0);
-      const now = Date.now();
-      if (at && now - at < 300) return;
-      body.setAttribute('data-lock-at', String(now));
       body.setAttribute('data-lock-h', String(cur));
-      body.style.height = cur + 'px';
-      body.style.maxHeight = cap + 'px';
+      body.style.minHeight = cur + 'px';
     }
 
     function unlockBodyHeight(body) {
       if (!body.hasAttribute('data-lock-h')) return;
       body.removeAttribute('data-lock-h');
       body.removeAttribute('data-lock-at');
-      body.style.height = '';
-      body.style.maxHeight = '';
+      body.style.minHeight = '';
     }
 
     function sigOfRows(rows, nodes, keyOrder) {
@@ -981,7 +1000,9 @@ window.__ModuleLoader__.load({
         for (const a of Array.from(root.querySelectorAll('[' + SM_ANCHOR_ATTR + ']'))) {
           if (!live.has(a.getAttribute(SM_ANCHOR_ATTR) || '')) a.remove();
         }
-        for (const row of Array.from(root.querySelectorAll('[' + SM_FOLD_ATTR + ']'))) row.removeAttribute(SM_FOLD_ATTR);
+        // 不再「先全摘再全挂」：那样每 80ms 让所有原行在 display:none 之间来回切一次，
+        // 展开态下看着就是一整片闪。改成记 want，最后只摘掉不再需要的。
+        const wantRows = new Set();
         const open = openRef.current || [];
         let hit = 0;
         // 按快照里算出的 keys 逐行折叠（照喵记忆的 applyFoldState），
@@ -1004,7 +1025,10 @@ window.__ModuleLoader__.load({
           const isOpen = open.indexOf(g.id) !== -1;
           // 照喵记忆：原行始终藏起来，展开靠克隆体——不是「展开就把原行放出来」。
           // 否则展开时宿主那些 turn 内工具卡片会把整页撑开，跟折叠条抢戏。
-          for (const r of rows) r.setAttribute(SM_FOLD_ATTR, 'true');
+          for (const r of rows) {
+            wantRows.add(r);
+            if (r.getAttribute(SM_FOLD_ATTR) !== 'true') r.setAttribute(SM_FOLD_ATTR, 'true');
+          }
           const first = rows[0];
           let anchor = root.querySelector('[' + SM_ANCHOR_ATTR + '="' + cssEscape(g.id) + '"]');
           if (!anchor) {
@@ -1019,6 +1043,9 @@ window.__ModuleLoader__.load({
           if (!foldDiagTail && g.form !== 'recall') foldDiagTail = ' chain=' + chainOf(first);
           hit += 1;
         }
+        for (const row of Array.from(root.querySelectorAll('[' + SM_FOLD_ATTR + ']'))) {
+          if (!wantRows.has(row)) row.removeAttribute(SM_FOLD_ATTR);
+        }
         const stamp = Date.now();
         if (stamp - lastBeat > 4000) {
           lastBeat = stamp;
@@ -1028,12 +1055,21 @@ window.__ModuleLoader__.load({
       };
       let lastBeat = 0;
       let lastHit = 0;
+      // 自己改 DOM 也会被 MutationObserver 看见，不加这个闸就是「自己触发自己」的
+      // 80ms 死循环：流式输出期间 apply 跑一遍，observer 立刻排队下一遍。
+      let applying = false;
+      const obsRef = useRef(null);
       const apply = () => {
+        applying = true;
         try { applyInner() } catch (err) {
           console.warn('[server-memory] fold failed', err);
           try { document.documentElement.setAttribute('data-sm-diag', 'ERR ' + String(err && err.message || err).slice(0, 160)); } catch (_) { /* ignore */ }
         }
         try { document.documentElement.setAttribute('data-sm-diag', 'diag=' + foldDiag + ' hit=' + lastHit + ' tail=' + String(foldDiagTail || '').slice(0, 120)); } catch (_) { /* ignore */ }
+        // MutationObserver 的回调是微任务，apply 同步结束时会话还没跑，
+        // 单靠 applying 标志挡不住——得把自己这轮造成的记录直接丢掉。
+        try { if (obsRef.current) obsRef.current.takeRecords(); } catch (_) { /* ignore */ }
+        applying = false;
       };
       applyRef.current = apply;
 
@@ -1042,10 +1078,12 @@ window.__ModuleLoader__.load({
         beat('fold:mount ' + foldDiag);
         let timer = 0;
         const observer = new MutationObserver(() => {
+          if (applying) return;
           window.clearTimeout(timer);
           timer = window.setTimeout(() => { if (applyRef.current) applyRef.current(); }, 80);
         });
         const watch = foldRoot(sentinel.current);
+        obsRef.current = observer;
         observer.observe(watch || document.body, { childList: true, subtree: true });
         if (applyRef.current) applyRef.current();
         const late = window.setTimeout(() => { if (applyRef.current) applyRef.current(); }, 1200);
