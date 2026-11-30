@@ -495,102 +495,6 @@ window.__ModuleLoader__.load({
 
     // ------------------------------------------------------------ 会话内胶囊
     // 输入框下面那一行小字：一眼看到插件活着没有、这轮召回了几条。
-    function relTime(ts) {
-      if (!ts) return '—';
-      const s = Math.max(0, Math.round((Date.now() - ts) / 1000));
-      if (s < 60) return `${s} 秒前`;
-      if (s < 3600) return `${Math.round(s / 60)} 分钟前`;
-      if (s < 86400) return `${Math.round(s / 3600)} 小时前`;
-      return `${Math.round(s / 86400)} 天前`;
-    }
-
-    function MemoryChip({ sessionId }) {
-      const [st, setSt] = useState(null);
-      const [open, setOpen] = useState(false);
-      const [err, setErr] = useState('');
-
-      const pull = useCallback(() => {
-        const qs = new URLSearchParams({ session: String(sessionId ?? '') });
-        fetch(`${API}/status?${qs}`, { headers: { accept: 'application/json' } })
-          .then((r) => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); })
-          .then((d) => { setSt(d); setErr(''); })
-          .catch((e) => setErr(String(e?.message ?? e)));
-      }, [sessionId]);
-
-      useEffect(() => {
-        pull();
-        const t = setInterval(pull, 10000);
-        return () => clearInterval(t);
-      }, [pull]);
-
-      const entry = st?.entry ?? null;
-      const age = entry?.at ? Date.now() - entry.at : null;
-      const dot = err || (st && !st.live) ? '#ef4444'
-        : age != null && age < 90e3 ? '#34d399'
-          : entry ? '#fbbf24' : '#9aa0a6';
-      const rf = st?.reflect ?? { phase: 'idle' };
-      const bits = ['记忆', st?.total ? String(st.total) : (err ? '断开' : '…')];
-      if (entry?.recall) bits.push(`召回 ${entry.recall}`);
-      if (entry?.snapshot) bits.push('快照');
-      if (entry?.reflect) bits.push('反思');
-      // 反思投递态盖过普通文案：进行中/已完成单独一行，像 meow 的 notice.reflect.*。
-      const reflectLine = rf.phase === 'running'
-        ? `▸ 记忆反思任务进行中…${rf.why ? `（${rf.why}）` : ''}`
-        : rf.phase === 'done'
-          ? `▸ 记忆反思任务已完成${rf.writtenLevel ? `（写入 ${rf.writtenLevel}）` : ''}`
-          : '';
-      if (rf.phase === 'running') bits.push('反思中');
-      if (rf.phase === 'done') bits.push('已反思');
-
-      return h('div', {
-        style: { display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '6px', margin: '2px 0 6px' },
-      },
-        h('button', {
-          type: 'button',
-          onClick: () => setOpen((v) => !v),
-          title: err ? `取不到状态：${err}` : '记忆插件运行状态（点开看明细）',
-          style: {
-            display: 'inline-flex', alignItems: 'center', gap: '7px',
-            padding: '4px 12px', borderRadius: '999px', cursor: 'pointer',
-            border: '1px solid transparent',
-            background: 'transparent',
-            color: 'var(--dsw-alias-label-tertiary, rgba(127,127,127,.8))',
-            fontSize: '11px', lineHeight: '16px', opacity: 0.7,
-          },
-        },
-          h('span', {
-            style: {
-              width: '8px', height: '8px', borderRadius: '50%', background: dot,
-              boxShadow: 'none',
-            },
-          }),
-          h('span', null, bits.join(' · ')),
-          h('span', { style: { opacity: 0.6, fontSize: '10px' } }, open ? '▲' : '▼'),
-          h('span', { style: { opacity: 0.55, fontSize: '10px' } }, st?.uptimeMs != null ? `· ${Math.max(1, Math.round(st.uptimeMs / 60000))}m` : '')),
-        reflectLine
-          ? h('div', {
-            style: {
-              fontSize: '11px', lineHeight: '16px', opacity: 0.7,
-              color: 'var(--dsw-alias-label-tertiary, rgba(127,127,127,.8))',
-            },
-          }, reflectLine)
-          : null,
-        open ? h('div', { style: { ...card, fontSize: '11px', padding: '8px 12px', minWidth: '300px' } },
-          h('div', { style: { ...mono, wordBreak: 'break-all' } }, `库 ${st?.dbPath || '—'}`),
-          h('div', { style: { ...mono, ...dim, wordBreak: 'break-all' } }, `工作区 ${st?.workspace || '—'}`),
-          h('div', { style: { ...mono } },
-            st?.uptimeMs != null ? `进程已跑 ${Math.max(1, Math.round(st.uptimeMs / 60000))} 分钟` : '进程态未知（接口没回）',
-            st?.bootAt ? ` · 起于 ${new Date(st.bootAt).toLocaleTimeString()}` : ''),
-          h('div', { style: { ...mono } },
-            entry
-              ? `本会话第 ${entry.turns} 次注入 · 召回 ${entry.recall || 0} 条 · ${relTime(entry.at)}`
-              : '本会话还没有注入记录（说句话就会触发）'),
-          err ? h('div', { style: { ...mono, color: '#ef4444' } }, `错误 ${err}`) : null,
-          h('div', { style: { ...mono, ...dim } }, '全部明细：左下齿轮 → 记忆库'),
-        ) : null);
-    }
-
-
     function flatText(content) {
       if (typeof content === 'string') return content;
       if (Array.isArray(content)) return content.map(flatText).filter(Boolean).join('\n');
@@ -1197,12 +1101,6 @@ window.__ModuleLoader__.load({
           order: 60,
           label: '记忆库',
         }, MemoryPanel);
-        boot('conversation.composer.dock', {
-          name: 'conversation.composer.dock',
-          id: 'server-memory-chip',
-          order: 40,
-          label: '记忆状态',
-        }, MemoryChip);
         boot('conversation.composer.dock', {
           name: 'conversation.composer.dock',
           id: 'server-memory-fold',
