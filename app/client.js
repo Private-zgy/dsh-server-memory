@@ -831,6 +831,10 @@ window.__ModuleLoader__.load({
       clone.removeAttribute('data-chat-flow-key');
       clone.removeAttribute('data-chat-anchor-key');
       clone.removeAttribute('data-chat-flow-kind');
+      // 宿主有些行的子元素自己也带 flow-key。不清掉的话，rowOfKey 会命中展开体
+      // 里的克隆行 —— 锚点就被插进 body 里，body 每次重建又把锚点清掉，
+      // 于是「折叠条嵌套 + 反复出现消失」（主人 2026-12-01 00:48 报的）。
+      for (const el of Array.from(clone.querySelectorAll('[data-chat-flow-key]'))) el.removeAttribute('data-chat-flow-key');
       for (const el of Array.from(clone.querySelectorAll('[data-chat-call-id]'))) {
         const host = el.parentElement;
         if (host && host !== clone) host.remove();
@@ -1003,6 +1007,7 @@ window.__ModuleLoader__.load({
       };
 
       const anchorMissRef = useRef(null);
+      const rowMissRef = useRef(null);
       const applyInner = () => {
         const root = foldRoot(sentinel.current);
         if (!root) {
@@ -1030,6 +1035,7 @@ window.__ModuleLoader__.load({
         // 视口被反复顶走——主人 2026-12-01 报的「漂移」就是这个。
         let foldedChanged = false;
         const anchorMiss = anchorMissRef.current || (anchorMissRef.current = new Map());
+        const rowMiss = rowMissRef.current || (rowMissRef.current = new Map());
         const open = openRef.current || [];
         let hit = 0;
         // 按快照里算出的 keys 逐行折叠（照喵记忆的 applyFoldState），
@@ -1062,11 +1068,21 @@ window.__ModuleLoader__.load({
           const seed = rowOfKey(root, g.id, g.anchor && g.anchor.text);
           if (seed && rows.indexOf(seed) === -1) rows.unshift(seed);
           if (!rows.length) {
-            // 这一轮的行还没挂载（虚拟滚动），此时别留一条空按钮在那儿。
+            // 这一轮的行暂时找不到（虚拟滚动卸载 / 流式期间 key 还没挂上）。
+            // 以前这里无条件 remove，于是「组还在、行一时找不到」就把横条删掉，
+            // 下一次 apply 又建回来 —— 主人 00:48 报的「还是会闪烁」就是这条路径。
+            // 和锚点清理一样给滞后期，连续 3 次真的找不到才删。
             const stale = root.querySelector('[' + SM_ANCHOR_ATTR + '="' + cssEscape(g.id) + '"]');
-            if (stale) stale.remove();
+            if (stale) {
+              const miss = (rowMiss.get(g.id) || 0) + 1;
+              rowMiss.set(g.id, miss);
+              // 不删，只藏：虚拟滚动把这一轮的行卸载了，横条就该跟着不见；
+              // 但行回来时还能立刻显示，不用重建（重建就是闪）。
+              if (miss >= 3 && stale.style.display !== 'none') stale.style.display = 'none';
+            }
             continue;
           }
+          rowMiss.delete(g.id);
           const isOpen = open.indexOf(g.id) !== -1;
           // 照喵记忆：原行始终藏起来，展开靠克隆体——不是「展开就把原行放出来」。
           // 否则展开时宿主那些 turn 内工具卡片会把整页撑开，跟折叠条抢戏。
@@ -1075,8 +1091,15 @@ window.__ModuleLoader__.load({
             if (r.getAttribute(SM_FOLD_ATTR) !== 'true') { r.setAttribute(SM_FOLD_ATTR, 'true'); foldedChanged = true; }
           }
           const first = rows[0];
-          let anchor = root.querySelector('[' + SM_ANCHOR_ATTR + '="' + cssEscape(g.id) + '"]');
+          let anchor = null;
+          for (const cand of Array.from(root.querySelectorAll('[' + SM_ANCHOR_ATTR + '="' + cssEscape(g.id) + '"]'))) {
+            if (cand.closest('[data-sm-body]')) { cand.remove(); continue; } // 历史污染，删掉重建到 body 外
+            anchor = cand;
+            break;
+          }
           if (!anchor) {
+            // 落点行必须在展开体外面：body 里的克隆行不是真行，插进去就成了嵌套。
+            if (first.closest('[data-sm-body]')) continue;
             anchor = document.createElement('div');
             anchor.setAttribute(SM_ANCHOR_ATTR, g.id);
             if (first.parentElement) first.parentElement.insertBefore(anchor, first);
@@ -1084,6 +1107,7 @@ window.__ModuleLoader__.load({
           // 照喵记忆 ensureAnchor：锚点只在创建那一次落位，之后**永不搬动**。
           // 以前这里每轮都校正位置，组内首行一换（流式时 assistant-step 不断被
           // 新行替代）就把横条搬上搬下——主人 2026-12-01 说的「漂移」就是它。
+          if (anchor.style.display === 'none') anchor.style.display = '';
           paintAnchor(anchor, g, isOpen, () => toggle(g.id), rows, g.keys);
           if (!foldDiagTail && g.form !== 'recall') foldDiagTail = ' chain=' + chainOf(first);
           hit += 1;

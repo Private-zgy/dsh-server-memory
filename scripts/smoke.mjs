@@ -491,7 +491,16 @@ test('轮次号有缓存，组不会因为 turnOf 抖动而闪（反复出现消
 
 test('锚点删除有滞后期，短暂消失不立刻删', () => {
   contains(CLIENT_SRC, 'anchorMiss', '缺少缺失计数');
-  contains(CLIENT_SRC, 'if (miss >= 3)', '滞后期被去掉');
+  contains(CLIENT_SRC, 'if (miss >= 3 && stale.style.display', '找不到行时应隐藏而不是删除（删除后重建就是闪）');
+});
+
+test('克隆行必须清掉内部 flow-key（否则锚点会被插进展开体，形成嵌套）', () => {
+  contains(CLIENT_SRC, "clone.querySelectorAll('[data-chat-flow-key]')", '克隆体内部的 flow-key 没清');
+});
+
+test('锚点不许落进展开体里（嵌套会让 body 重建时把它删掉）', () => {
+  contains(CLIENT_SRC, "if (first.closest('[data-sm-body]')) continue", '缺少落点保护');
+  contains(CLIENT_SRC, "if (cand.closest('[data-sm-body]')) { cand.remove(); continue; }", '缺少历史污染自愈');
 });
 
 test('锚点只在创建时落位，之后不搬（搬动 = 横条上下漂移）', () => {
