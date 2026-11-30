@@ -106,6 +106,28 @@ export class Store {
     return set;
   }
 
+  /**
+   * 按需加列（只 ADD COLUMN，不改不删）。superseded_by 用来记「这条被哪条取代了」，
+   * 比单纯 status='archived' 多说一句因果，翻旧条目时不会只剩一句「已归档」。
+   */
+  ensureColumn(level, name, type = 'TEXT') {
+    const L = assertLevel(level);
+    if (this.columns(L).has(name)) return false;
+    this.open().exec(`ALTER TABLE ${L} ADD COLUMN ${name} ${type}`);
+    this.cols.get(L).add(name);
+    return true;
+  }
+
+  /** 给所有层补齐 superseded_by（幂等，老库也能跑）。 */
+  ensureSchema() {
+    const added = [];
+    for (const l of LEVELS) {
+      if (!this.hasLevel(l)) continue;
+      try { if (this.ensureColumn(l, 'superseded_by')) added.push(l); } catch { /* 库可能只读 */ }
+    }
+    return added;
+  }
+
   hasLevel(level) {
     try {
       return this.columns(level).size > 0;
@@ -122,6 +144,33 @@ export class Store {
       out[l] = Object.fromEntries(r.map((x) => [x.status, x.c]));
     }
     return out;
+  }
+
+  /**
+   * 作用域分布：按 project 字段统计 active 条数（跨层汇总）。
+   * 空 project 与「全局」合并成一条「全局」，方便面板直接显示「全局 N · 各项目 M」。
+   * levelOf 也一并给出——面板要能点进去看。
+   */
+  projectCounts() {
+    const out = new Map();
+    for (const l of LEVELS) {
+      if (!this.hasLevel(l)) continue;
+      let rows = [];
+      try {
+        rows = this.open().prepare(`SELECT project, COUNT(*) AS c FROM ${l} WHERE status = 'active' GROUP BY project`).all();
+      } catch { continue; }
+      for (const r of rows) {
+        const raw = r.project === null || r.project === undefined ? '' : String(r.project).trim();
+        const names = !raw || raw === GLOBAL_PROJECT ? [GLOBAL_PROJECT] : raw.split(',').map((x) => x.trim()).filter(Boolean);
+        for (const n of names) {
+          const cur = out.get(n) ?? { project: n, count: 0, levels: {} };
+          cur.count += r.c;
+          cur.levels[l] = (cur.levels[l] ?? 0) + r.c;
+          out.set(n, cur);
+        }
+      }
+    }
+    return [...out.values()].sort((a, b) => (b.project === GLOBAL_PROJECT ? -1 : a.project === GLOBAL_PROJECT ? 1 : b.count - a.count));
   }
 
   /**
@@ -189,6 +238,7 @@ export class Store {
       corrected: row.corrected ? 1 : 0,
       goal: row.goal ?? null,
       resident: row.resident ? 1 : 0,
+      superseded_by: row.superseded_by ?? null,
     };
     if (L === 'project' && !full.project) full.project = '未分类';
     const use = Object.keys(full).filter((k) => cols.has(k) && full[k] !== undefined);
@@ -218,6 +268,7 @@ export class Store {
     if (patch.corrected !== undefined) assign('corrected', patch.corrected ? 1 : 0);
     if (patch.last_accessed_at !== undefined) assign('last_accessed_at', patch.last_accessed_at);
     if (patch.resident !== undefined) assign('resident', patch.resident ? 1 : 0);
+    if (patch.superseded_by !== undefined) assign('superseded_by', patch.superseded_by);
     assign('updated_at', patch.updated_at ?? Date.now());
     if (sets.length === 0) return this.get(L, id);
     const sql = `UPDATE ${L} SET ${sets.join(', ')} WHERE id = ?`;

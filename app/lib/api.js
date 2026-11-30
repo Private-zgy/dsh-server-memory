@@ -108,16 +108,18 @@ export function registerApi(ctx, { cfg, rank, log = () => {}, cfgCache = { mtime
       if (!store) return { ...w, counts: null, total: 0, projects: [] };
       let counts = null;
       let projects = [];
+      let projectCounts = [];
       try {
         counts = store.counts();
         projects = store.projectNames().slice(0, 24);
+        projectCounts = store.projectCounts();
       } catch (err) {
         log(`[server-memory] 读库失败 ${w.dbPath}：${err?.message ?? err}`);
       }
       const total = counts
         ? Object.values(counts).reduce((a, m) => a + Object.values(m).reduce((x, y) => x + y, 0), 0)
         : 0;
-      return { ...w, counts, total, projects };
+      return { ...w, counts, total, projects, projectCounts };
     });
 
     const agentsPath = agentsPathOf(cfg);

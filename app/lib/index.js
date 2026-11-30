@@ -8,10 +8,11 @@ import { residentStats, updateResident, readAgents, sectionsOf } from './agents.
 import { splitAuto, joinAuto, dropDuplicates, dropInternalDuplicates, renderItems, blockStats, similarity } from './resident.js';
 import { findSection } from './agents.js';
 import {
-  buildSnapshot, buildRecallText, hasLiveSnapshot, hasSnapshot, latestUserText, recallMessage,
+  buildSnapshot, buildRecallText, buildReplayText, hasLiveSnapshot, hasSnapshot, latestUserText, recallMessage, replayMessage,
   recentText, snapDiag, snapshotMessage, spliceSnapshot,
 } from './inject.js';
 import { runDream, logDream } from './dream.js';
+import { assertClean, redactText, guardSummary, scanText } from './guard.js';
 import { registerApi } from './api.js';
 import { runLint, CODES } from './lint.js';
 import {
@@ -74,7 +75,19 @@ function configOf(raw = {}) {
       injectTopK: Number(raw.recall?.injectTopK ?? 2),
       // 每轮注入的字符预算：宁可少塞一条，也别把上下文撑满。一条记忆正文通常 200–400 字。
       injectBudgetChars: Number(raw.recall?.injectBudgetChars ?? 900),
-      injectMinScore: Number(raw.recall?.injectMinScore ?? 3.5),
+      // 要点模式：每条只注入一句要点 + id8，正文按需 mem_read（3 条 744 字 → 约 240 字）
+      briefMode: raw.recall?.briefMode ?? true,
+      briefChars: Number(raw.recall?.briefChars ?? 60),
+      // 绝对门槛：2026-11-30 用 158 条真库标定——15 条正例 top1 最低 21.64，
+      // 3 条负例最高 7.79，中间是空档，取 10 落在空档里（分数尺度是 BM25+长度归一后
+      // 的绝对值，加新特征时这个数要重标；标定方法就是 scripts/eval.mjs 跑正负例分布）。
+      injectMinScore: Number(raw.recall?.injectMinScore ?? 10),
+      // 作用域：true=按「全局 + 当前项目」排序（别的项目降权），false=老行为（不分作用域）
+      projectScope: raw.recall?.projectScope ?? true,
+      // 会话级：本会话写过、被压缩挤掉的记忆回放几条（关掉就不回放）
+      replayEnabled: raw.recall?.replayEnabled ?? true,
+      replayMax: Number(raw.recall?.replayMax ?? 3),
+      crossProjectFactor: Number(raw.recall?.crossProjectFactor ?? 0.45),
       // 相对门槛：低于「本轮回合最高分 × 该比例」的条目一律不注入。
       // 绝对门槛挡不住「全都很低分但都过线」的情况，相对门槛才是防噪声注入的那道闸。
       injectRelCutoff: Number(raw.recall?.injectRelCutoff ?? 0.75),
@@ -87,9 +100,21 @@ function configOf(raw = {}) {
       dedupeThreshold: Number(raw.resident?.dedupeThreshold ?? 0.5),
       maxPerLevel: Number(raw.resident?.maxPerLevel ?? 12),
     },
+    write: {
+      // 自动合并：新建时若库里有够像的条目（同层），直接并进去而不是新增
+      autoMerge: raw.write?.autoMerge ?? true,
+      autoMergeSim: Number(raw.write?.autoMergeSim ?? 0.6),
+    },
     dream: {
       enabled: raw.dream?.enabled ?? true,
       idleMinutes: Number(raw.dream?.idleMinutes ?? 180),
+      // 只在非高峰时段整理（本地小时；start > end 视为跨午夜；start === end 视为全天）
+      // 默认 0:00–8:00 —— DeepSeek 闲时价窗口，白天整理纯烧钱。
+      windowStart: Number(raw.dream?.windowStart ?? 0),
+      windowEnd: Number(raw.dream?.windowEnd ?? 8),
+      // 同一个夜间窗口只整理一次：整理本身幂等，跑第二遍没东西可合，
+      // 白烧 token（主人 2026-11-30 20:05 问「会不会一直合并」后的加固）。
+      oncePerWindow: raw.dream?.oncePerWindow ?? true,
       checkMinutes: Number(raw.dream?.checkMinutes ?? 5),
       mergeThreshold: Number(raw.dream?.mergeThreshold ?? 0.72),
       staleDays: Number(raw.dream?.staleDays ?? 120),
@@ -107,12 +132,17 @@ function configOf(raw = {}) {
       minChars: Number(raw.reflect?.minChars ?? 40),
       judgeMaxTokens: Number(raw.reflect?.judgeMaxTokens ?? 256),
       judgeTimeoutMs: Number(raw.reflect?.judgeTimeoutMs ?? 8000),
-      // 同一会话两次反思的最小间隔（防连续 YES 刷屏）。喵记忆不设冷却，这里也归零，
-      // 真正的节流交给下面的 autoToolSteps 与模型判断，不再用时间挡。
-      quietMinutes: Number(raw.reflect?.quietMinutes ?? 0),
-      // 喵记忆的硬阈值：一轮里工具步数到这么多就直接反思，不用问模型。
-      // 这是「干完活就自动反思」的主通道，模型判断只是补充（步数不够但可能有大事实）。
-      autoToolSteps: Number(raw.reflect?.autoToolSteps ?? 7),
+      // 同一会话两次反思的最小间隔（分钟）。主人 2026-11-30 19:36 要求「反思要有阈值，
+      // 不能每轮都反思」——原来归零导致 19:28/19:32/19:35/19:36 连排四次，太吵。
+      quietMinutes: Number(raw.reflect?.quietMinutes ?? 30),
+      // 同一个会话里，距上次反思至少要跨过这么多个 turn，不足就整轮不做反思。
+      minTurnsBetween: Number(raw.reflect?.minTurnsBetween ?? 2),
+      // 硬阈值：一轮里工具步数到这么多才「干完活自动反思」。
+      // 7 → 12：7 步太容易到，几乎每轮都过线，等于没有阈值。
+      autoToolSteps: Number(raw.reflect?.autoToolSteps ?? 12),
+      // 自动通道还要看本轮体量：正文去掉空白后少于这么多字，说明这轮就是问一句答一句，
+      // 没什么可记的，不值得花一次反思（模型判断通道仍可覆盖）。
+      autoMinChars: Number(raw.reflect?.autoMinChars ?? 600),
     },
     log: raw.log ?? true,
   };
@@ -138,6 +168,86 @@ export function markMemoryWritten(level) {
   runtime.reflect = { ...r, writtenAt: Date.now(), writtenLevel: level ?? '' };
 }
 
+/**
+ * 本会话写过的记忆 id 账本（对齐喵记忆的 inject.writtenSection）：
+ * 只记 id + 层级 + 时间，正文永远回库现读——这样别人改过、归档过，回放时看到的都是最新状态。
+ * 存在 state 文件里，按会话 id 分桶，每桶最多 40 条。
+ */
+const WRITTEN_MAX = 40;
+
+export function noteWritten(cfg, sid, level, id) {
+  if (!cfg || !sid || !level || !id) return;
+  const path = statePathOf(cfg);
+  const st = readState(path);
+  const map = st.written && typeof st.written === 'object' && !Array.isArray(st.written) ? st.written : {};
+  const list = Array.isArray(map[sid]) ? map[sid] : [];
+  if (list.some((e) => e && e.id === id)) return;
+  list.push({ level, id, at: Date.now() });
+  map[sid] = list.slice(-WRITTEN_MAX);
+  // 桶太多说明历史会话堆着，留最近 30 个会话的账本
+  const keys = Object.keys(map);
+  if (keys.length > 30) for (const k of keys.slice(0, keys.length - 30)) delete map[k];
+  writeState(path, { ...st, written: map });
+}
+
+/**
+ * 写入前的近重复扫描：全库 active 里跟这段正文相似度 ≥ thr 的前 limit 条。
+ * 喵记忆的 memory_remember 会直接合并；我们不做自动合并（合并是不可逆的，
+ * 万一两条其实是一个概念的两种说法就被吃掉了），只把结果摊给调用方看，
+ * 由它决定改用 mem_update。
+ */
+export function nearDup(store, content, { thr = 0.55, limit = 3 } = {}) {
+  const text = String(content ?? '').trim();
+  if (text.length < 24) return [];
+  const out = [];
+  for (const lv of LEVELS) {
+    if (!store.hasLevel(lv)) continue;
+    let rows = [];
+    try { rows = store.list(lv, { status: 'active' }); } catch { continue; }
+    for (const r of rows) {
+      const sim = similarity(text, String(r.content ?? ''));
+      if (sim >= thr) out.push({ level: lv, row: r, sim });
+    }
+  }
+  out.sort((a, b) => b.sim - a.sim);
+  return out.slice(0, limit);
+}
+
+/**
+ * 自动合并：把新正文追加到已存在的近重复条目尾部，不再新建。
+ * 铁律同 dream——**不丢数据**：旧正文原样保留，新正文另起一段附在后面；
+ * 若新正文整段已经被旧正文包含，就只碰 updated_at，正文不动。
+ */
+export function autoMergeInto(store, level, row, content) {
+  const old = String(row?.content ?? '');
+  const add = String(content ?? '').trim();
+  if (!old || !add) return null;
+  if (old.includes(add)) {
+    try { store.update(level, row.id, { keywords: parseKeywords(`${(row.keywords ?? []).join(',')}`) }); } catch { /* 只更新关键词失败也无所谓 */ }
+    return { row, merged: false };
+  }
+  const next = `${old}\n\n${add}`;
+  try {
+    const updated = store.update(level, row.id, { content: next });
+    return { row: updated ?? row, merged: true };
+  } catch { return null; }
+}
+
+function nearDupNote(list) {
+  if (!list || !list.length) return '';
+  const lines = list.map((h) => `  · ${(h.sim * 100).toFixed(0)}% [${h.level}] ${String(h.row.id).slice(0, 8)} ${snippet(h.row.content, 90)}`);
+  return ['库里已有高度相近的条目（写之前先看一眼，能改就别新增）：', ...lines].join('\n');
+}
+
+export function writtenOf(cfg, sid) {
+  if (!cfg || !sid) return [];
+  try {
+    const map = readState(statePathOf(cfg)).written;
+    const list = map && Array.isArray(map[sid]) ? map[sid] : [];
+    return list.filter((e) => e && e.id && e.level);
+  } catch { return []; }
+}
+
 function noteSession(key, rec) {
   if (!key) return;
   runtime.lastAt = Date.now();
@@ -149,6 +259,56 @@ function noteSession(key, rec) {
   }
 }
 
+/**
+ * 当前会话「正对哪个项目」：拿工作区路径的末段（以及整条路径）去和库里的项目名比对，
+ * 命中就返回项目名，命中不到返回 null（=只按全局口径注入）。
+ * 喵记忆记的是 currentProject（由 mem_remember 的 project 参数更新），
+ * 我们这里更保守：靠路径判，判不出就当没有项目域，不瞎猜。
+ */
+/**
+ * 非高峰时段判定：只在窗口内整理记忆。
+ * start === end 视为全天；start > end 视为跨午夜（比如 22 → 6）。
+ * 时间取本地时区（宿主 TZ=Asia/Shanghai），不用 UTC 免得差 8 小时。
+ */
+export function inDreamWindowOf(dream, now = new Date()) {
+  const start = Number(dream?.windowStart);
+  const end = Number(dream?.windowEnd);
+  if (!Number.isFinite(start) || !Number.isFinite(end)) return true;
+  if (start === end) return true;
+  const h = now.getHours() + now.getMinutes() / 60;
+  return start < end ? h >= start && h < end : h >= start || h < end;
+}
+
+export function projectOfWorkspace(store, workspace, query = '') {
+  if (!store) return null;
+  let names = [];
+  try { names = store.projectNames(); } catch { return null; }
+  const real = names.filter((n) => n && n !== '全局');
+  if (!real.length) return null;
+  // 一、工作区路径能直接对上项目名（最硬）：/mnt/data/apps/dsh-server-memory → dsh-server-memory
+  const base = String(workspace ?? '').replace(/[\\/]+$/, '').split(/[\\/]/).pop() ?? '';
+  const lowerBase = base.toLowerCase();
+  const lowerWs = String(workspace ?? '').toLowerCase();
+  if (lowerBase) {
+    for (const n of real) {
+      const ln = String(n).toLowerCase();
+      if (ln === lowerBase || lowerBase.includes(ln) || ln.includes(lowerBase)) return n;
+      if (lowerWs.includes(`/${ln}`)) return n;
+    }
+  }
+  // 二、路径判不出（比如工作区叫 whale-work），就看这句话里点了哪个项目名。
+  //     长名优先，避免 javbox 被 dsh 这种短名抢走。
+  const q = String(query ?? '').toLowerCase();
+  if (q) {
+    const sorted = [...real].sort((a, b) => String(b).length - String(a).length);
+    for (const n of sorted) {
+      const ln = String(n).toLowerCase();
+      if (ln.length >= 3 && q.includes(ln)) return n;
+    }
+  }
+  return null;
+}
+
 function storeFor(cfg, exec) {
   const res = resolveWorkspace(exec, cfg);
   if (!res.dbPath) throw new Error('找不到记忆库：会话没有 cwd，config.workspaces 也没有可用的库');
@@ -158,6 +318,13 @@ function storeFor(cfg, exec) {
   let st = stores.get(res.dbPath);
   if (!st) {
     st = new Store(res.dbPath, {});
+    // 老库补一列 superseded_by（取代链），只 ADD COLUMN，不动旧数据
+    try {
+      const added = st.ensureSchema();
+      if (added.length && cfg.log) console.log(`[server-memory] 补列 superseded_by：${added.join(', ')}`);
+    } catch (err) {
+      if (cfg.log) console.warn('[server-memory] 补列失败（不影响读写）：', err?.message ?? err);
+    }
     stores.set(res.dbPath, st);
   }
   return { store: st, workspace: res.workspace, dbPath: res.dbPath };
@@ -169,6 +336,14 @@ const STOP_CJK = new Set([
   '这个', '那个', '可以', '如果', '因为', '所以', '就是', '已经', '现在', '我们', '你们', '他们',
   '什么', '的话', '一个', '不是', '没有', '还是', '但是', '而且', '这样', '那样', '时候', '东西',
   '地方', '问题', '一下', '怎么', '为什么', '是不是', '有没有', '多少', '哪些', '这里', '那里',
+  '好像', '这么', '那么', '只是', '只有', '才有', '一直', '回复', '一句', '两句',
+]);
+
+// 短语加成专用：含这些虚字的中文片段（「才回复」「回复我」「我一句」）跨过了词边界，
+// 3–4 字窗口一滑就滑出来，整段出现在别条正文里纯属巧合，不算「短语命中」。
+const VIRTUAL_CJK = new Set([
+  ...'的了是我你他她它这在有不个么什怎样才就都也还和与及或对把被从让给但而所以因为如果',
+  ...'一二三四五六七八九十吗呢吧啊哦呀嘛着过很太更最再又',
 ]);
 
 const CJK_RE = /[\u4e00-\u9fa5]+/g;
@@ -251,6 +426,8 @@ export function rank(rows, query, opts = {}) {
         for (let i = 0; i + L <= run.length; i += 1) {
           const p = run.slice(i, i + L);
           if (STOP_CJK.has(p)) continue;
+          // 片段里只要有虚字，就当作跨词噪声丢掉（「召回算法」「记忆反思」这类实词片段会留下）
+          if ([...p].some((c) => VIRTUAL_CJK.has(c))) continue;
           out.add(p);
         }
       }
@@ -297,13 +474,15 @@ export function rank(rows, query, opts = {}) {
     // 用 sqrt 压一压，既保留「命中的多更可信」，也不至于一条精准的长条目被埋掉。
     const todoBoost = asksTodo && isTodo(d.row) ? 1.6 : 1;
     // 一个核心词都没命中 → 只是蹭到了停用词级别的巧合，打折而不是直接丢（宁可选错也别漏）。
-    const coreFactor = coreHits > 0 ? 1 : 0.55;
+    // 一个核心词（IDF 前 8）都没命中 = 只蹭到了虚词级 bigram。0.55 时这类条目还能摸到
+    // 3.5 的门槛（实测「效果好像不理想…」把「隔几天才回一句」顶上 3.45），压到 0.4 才真沉下去。
+    const coreFactor = coreHits > 0 ? 1 : 0.4;
     let phraseHits = 0;
     for (const p of phrases) {
       if (d.hay.includes(p)) phraseHits += 1;
       if (phraseHits >= 3) break;
     }
-    const score = (sum + kwSum + phraseHits * 1.8) * lenNorm(d.toks.size)
+    const score = (sum + kwSum + phraseHits * 1.2) * lenNorm(d.toks.size)
       * Math.sqrt(coverage) * imp * rec * (titleHit ? 1.2 : 1) * todoBoost * coreFactor;
     scored.push({ row: d.row, score, hits, coreHits, phraseHits, coverage, matched });
   }
@@ -395,7 +574,8 @@ export function apply(ctx, rawConfig = {}) {
     try {
       console.warn(`[server-memory] v2 启动：dshHome=${cfg.dshHome} projectDir=${cfg.projectDir} `
         + `workspaces=[${cfg.workspaces.join(', ')}] recall=minHits${cfg.recall.minHits}/cov${cfg.recall.minCoverage}/top${cfg.recall.topK} `
-        + `dream=${cfg.dream.enabled ? `on(${cfg.dream.idleMinutes}min)` : 'off'}`);
+        + `dream=${cfg.dream.enabled ? `on(${cfg.dream.idleMinutes}min, window ${cfg.dream.windowStart}:00-${cfg.dream.windowEnd}:00)` : 'off'} `
+        + `autoMerge=${cfg.write?.autoMerge === false ? 'off' : `on(${cfg.write?.autoMergeSim ?? 0.6})`}`);
     } catch { /* 日志失败不影响功能 */ }
   }
 
@@ -453,6 +633,9 @@ export function apply(ctx, rawConfig = {}) {
       const level = normalizeLevel(args.file);
       const { store, dbPath } = storeFor(cfg, exec);
       const content = String(args.content ?? '').trim();
+      // 写入守卫：密钥/注入话术/外泄路径一律拦，别让记忆变成注入面。
+      // 用返回文本而不是抛错——宿主会把异常包成模板化的工具失败，主人看不清原因。
+      try { assertClean(content, { field: '正文' }); } catch (err) { return String(err?.message ?? err); }
       if (!content) return 'mem_write: content 为空，什么都没做。';
       const keywords = parseKeywords(args.keywords ?? autoKeywords(content));
       const importance = clampInt(args.importance ?? 2, 1, 4);
@@ -465,6 +648,7 @@ export function apply(ctx, rawConfig = {}) {
           return [`mem_write 预演（未落盘）— 更新 ${level}/${args.id}`, `新正文：`, indent(content.slice(0, 600)), '', '确认后带 confirm: true 重调。'].join('\n');
         }
         const next = store.update(level, args.id, { content, title: args.title, importance, keywords, project, subcategory: args.subcategory, resident: args.resident });
+        noteWritten(cfg, sessionIdOf(exec), level, args.id);
         return `已更新 ${level}/${args.id}（${dbPath}）→ ${next.content.length} 字。`;
       }
 
@@ -478,7 +662,26 @@ export function apply(ctx, rawConfig = {}) {
           indent(content.slice(0, 600)),
           '',
           '确认无误就再调一次，带 confirm: true。',
-        ].join('\n');
+          nearDupNote(nearDup(store, content)),
+        ].filter(Boolean).join('\n');
+      }
+      // 自动合并（主人 2026-11-30 19:56 拍板「可以，自动合并」）：
+      // 先看库里有没有够像的，够像就并进去，不新建——库里堆三条同义记忆是最贵的浪费。
+      if (cfg.write?.autoMerge !== false) {
+        const twin = nearDup(store, content, { thr: Number(cfg.write?.autoMergeSim ?? 0.6), limit: 1 })
+          .filter((h) => h.level === level)[0];
+        if (twin) {
+          const res = autoMergeInto(store, level, twin.row, content);
+          if (res) {
+            noteWritten(cfg, sessionIdOf(exec), level, res.row.id);
+            return [
+              `${res.merged ? '已自动合并' : '已有完全相同内容，未重复写入'} → ${level}/${res.row.id.slice(0, 8)}（${Math.round(twin.sim * 100)}% 相似）`,
+              `旧条目：${snippet(twin.row.content, 100)}`,
+              res.merged ? `新正文已追加到末尾，现在 ${res.row.content.length} 字。` : '正文未变。',
+              '要拆开就 mem_read 看全文再 mem_update 改。',
+            ].join('\n');
+          }
+        }
       }
       const row = store.insert(level, {
         content, title: args.title ?? '', importance, keywords, project,
@@ -487,6 +690,7 @@ export function apply(ctx, rawConfig = {}) {
         source_session: sessionIdOf(exec),
       });
       markMemoryWritten(level);
+      noteWritten(cfg, sessionIdOf(exec), level, row.id);
       return `✅ 已写入 ${level}/${row.id}（${dbPath}）  关键词：${row.keywords.join(' / ')}`;
     },
   }));
@@ -615,6 +819,10 @@ export function apply(ctx, rawConfig = {}) {
       ];
       if (level === 'project') out.push(`子类：${row.subcategory ?? '-'}　goal：${row.goal ?? '-'}`);
       if (level === 'lesson') out.push(`被纠正：${row.corrected ? '是' : '否'}`);
+      if (row.superseded_by) {
+        const into = locate(st, String(row.superseded_by));
+        out.push(`已被取代：${String(row.superseded_by).slice(0, 8)}${into?.row ? `（${into.level} · ${snippet(into.row.content, 60)}）` : ''}`);
+      }
       out.push('', String(row.content ?? ''));
       return out.join('\n');
     },
@@ -691,8 +899,22 @@ export function apply(ctx, rawConfig = {}) {
       const level = normalizeLevel(args.level ?? 'fact');
       const { store, dbPath } = storeFor(cfg, exec);
       const content = String(args.content ?? '').trim();
+      // 写入守卫：密钥/注入话术/外泄路径一律拦，别让记忆变成注入面。
+      // 用返回文本而不是抛错——宿主会把异常包成模板化的工具失败，主人看不清原因。
+      try { assertClean(content, { field: '正文' }); } catch (err) { return String(err?.message ?? err); }
       if (!content) return '记住: content 为空。';
       const keywords = parseKeywords(args.keywords ?? autoKeywords(content));
+      if (cfg.write?.autoMerge !== false) {
+        const twin = nearDup(store, content, { thr: Number(cfg.write?.autoMergeSim ?? 0.6), limit: 1 })
+          .filter((h) => h.level === level)[0];
+        if (twin) {
+          const res = autoMergeInto(store, level, twin.row, content);
+          if (res) {
+            noteWritten(cfg, sessionIdOf(exec), level, res.row.id);
+            return `${res.merged ? '已自动合并' : '已有完全相同内容，未重复写入'} → ${level}/${res.row.id.slice(0, 8)}（${Math.round(twin.sim * 100)}% 相似，${res.row.content.length} 字）`;
+          }
+        }
+      }
       const row = store.insert(level, {
         content,
         importance: clampInt(args.importance ?? 2, 1, 4),
@@ -700,7 +922,9 @@ export function apply(ctx, rawConfig = {}) {
         project: normalizeProject(args.project ?? GLOBAL_PROJECT),
         source_session: sessionIdOf(exec),
       });
-      return `已记住 ${level}/${row.id}（${dbPath}）  关键词：${row.keywords.join(' / ')}`;
+      noteWritten(cfg, sessionIdOf(exec), level, row.id);
+      const dup = nearDup(store, content).filter((h) => h.row.id !== row.id);
+      return [`已记住 ${level}/${row.id}（${dbPath}）  关键词：${row.keywords.join(' / ')}`, nearDupNote(dup)].filter(Boolean).join('\n');
     },
   }));
 
@@ -994,7 +1218,7 @@ export function apply(ctx, rawConfig = {}) {
         const ms = payload.modelSelection;
         if (ms?.provider && ms?.model) lastModel.set(key, { provider: String(ms.provider), model: String(ms.model) });
       } catch { /* 没有模型选择就算了，routeOf 会退回 requestHeader */ }
-      const marks = { recall: 0, reflect: false, snapshot: false };
+      const marks = { recall: 0, reflect: false, snapshot: false, replay: 0 };
       const finish = (m) => {
         noteSession(key, { turn, workspace: live.workspace, dbPath: live.dbPath, ...marks });
         return m;
@@ -1010,7 +1234,22 @@ export function apply(ctx, rawConfig = {}) {
         const turnKey = `${agent.id ?? agent.session?.header?.id ?? 'unknown'}#${payload.turn ?? 0}`;
         if (q.length >= 2 && lastRecallTurn.get(turnKey) !== 'done') {
           lastRecallTurn.set(turnKey, 'done');
-          let hits = rank(liveStore.allActive(), q, cfg.recall)
+          const ranked = rank(liveStore.allActive(), q, cfg.recall);
+          const curProject = cfg.recall.projectScope === false ? null : projectOfWorkspace(liveStore, live.workspace, q);
+          const scopeFactor = Number(cfg.recall.crossProjectFactor ?? 0.45);
+          // 作用域：全局（project=全局/空）对任何会话平等；当前项目满分；
+          // 别的项目不是丢掉而是乘 crossProjectFactor（默认 0.45）——
+          // 跨项目经验有时恰好有用，但不能盖过本项目和全局的。
+          if (curProject) {
+            for (const h of ranked) {
+              const p = h.row.project;
+              const inScope = !p || p === GLOBAL_PROJECT || projectMatches(p, curProject);
+              h.scopeFactor = inScope ? 1 : scopeFactor;
+              h.score *= h.scopeFactor;
+            }
+            ranked.sort((a, b) => b.score - a.score);
+          }
+          let hits = ranked
             .filter((h) => h.score >= cfg.recall.injectMinScore)
             .slice(0, cfg.recall.injectTopK);
           // 去重：我们的注入文本里带 `id8` 尾巴，按 id 判重比按正文前 24 字可靠得多
@@ -1037,7 +1276,33 @@ export function apply(ctx, rawConfig = {}) {
           }
           if (picked.length) {
             marks.recall = picked.length;
-            out = appendMsg(recallMessage(buildRecallText(picked), createUserMessage));
+            out = appendMsg(recallMessage(buildRecallText(picked, {
+              brief: cfg.recall.briefMode !== false,
+              briefChars: cfg.recall.briefChars,
+            }), createUserMessage));
+          }
+        }
+      }
+
+      // ---- 一·五、本会话写过、但已被压缩挤掉的记忆，补回来
+      // 判据不用压缩事件（宿主没给），直接看上下文里还认不认得出 id8 尾巴：
+      // 认得出 = 还在，别重复塞；认不出 = 被挤掉了，回库现读补一条。
+      if (cfg.recall.injectEnabled && cfg.recall.replayEnabled !== false) {
+        const sidRep = agent.session?.header?.id ?? '';
+        const wrote = writtenOf(cfg, sidRep);
+        if (wrote.length) {
+          const hay = (out.messages ?? incoming).map(textOf).join('\n');
+          const gone = wrote.filter((e) => !hay.includes(String(e.id).slice(0, 8)));
+          const rows = gone.slice(-Number(cfg.recall.replayMax ?? 3))
+            .map((e) => liveStore.get(e.level, e.id))
+            .filter((r) => r && String(r.status ?? 'active') === 'active');
+          if (rows.length) {
+            const msg = replayMessage(buildReplayText(rows), createUserMessage);
+            if (msg) {
+              out = appendMsg(msg);
+              marks.replay = rows.length;
+              if (cfg.log) console.log(`[server-memory] 回放本会话写过的 ${rows.length} 条记忆（上下文里已看不到）`);
+            }
           }
         }
       }
@@ -1128,6 +1393,24 @@ export function apply(ctx, rawConfig = {}) {
     },
   }));
 
+  // 非高峰时段判定：主人 2026-11-30 要求「非高峰期定时整理记忆」，
+  // 白天整理既打扰又贵（DeepSeek 闲时价窗口之外按原价算）。
+  // 注意：不要往 ctx 上挂自定义属性——Cordis 的 ctx 是 Proxy，
+  // 写未 provide 的键会抛 "cannot set property ... without provide"，
+  // 而且是**整个插件 entry 不激活**（工具、注入、定时器全没了），
+  // 2026-11-30 20:00 就这么翻过一次车。
+  const inDreamWindow = (now = new Date()) => inDreamWindowOf(cfg.dream, now);
+  // 窗口归属日：跨夜窗口（如 22→6）里凌晨那半边算前一天，避免同一个夜里被当成两天各跑一次。
+  const dreamWindowKey = (now = new Date()) => {
+    const d = new Date(now);
+    if (Number(cfg.dream.windowStart) > Number(cfg.dream.windowEnd) && d.getHours() < Number(cfg.dream.windowEnd)) {
+      d.setDate(d.getDate() - 1);
+    }
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  };
+  const dreamStatePath = statePathOf(cfg);
+  let lastDreamWindow = String(readState(dreamStatePath).lastDreamWindow ?? '');
+
   // 空闲自动整理：每 checkMinutes 看一次「多久没人说话」，够久了就整理一次
   const lastRecallTurn = new Map();
   let lastActivity = Date.now();
@@ -1138,6 +1421,9 @@ export function apply(ctx, rawConfig = {}) {
       if (dreamRunning) return;
       const idle = Date.now() - lastActivity;
       if (idle < cfg.dream.idleMinutes * 60000) return;
+      if (!inDreamWindow()) return;
+      const wkey = dreamWindowKey();
+      if (cfg.dream.oncePerWindow !== false && lastDreamWindow === wkey) return;
       dreamRunning = true;
       try {
         const live = cfg.workspaces.filter((w) => existsSync(dbPathFor(w, cfg.projectDir, cfg.dbName)));
@@ -1154,6 +1440,8 @@ export function apply(ctx, rawConfig = {}) {
           }
         }
         lastActivity = Date.now();
+        lastDreamWindow = wkey;
+        try { writeState(dreamStatePath, { ...readState(dreamStatePath), lastDreamWindow: wkey }); } catch { /* 记账失败不影响整理 */ }
       } catch (err) {
         if (cfg.log) console.warn('[server-memory] dream 失败：', err?.message ?? err);
       } finally {
@@ -1262,9 +1550,23 @@ export function apply(ctx, rawConfig = {}) {
       }
       if (scan.text.replace(/\s+/g, '').length < cfg.reflect.minChars) return;
       const prev = lastJudge.get(key);
-      if (prev && Date.now() - prev.at < cfg.reflect.quietMinutes * 60000) return;
-      const auto = scan.toolSteps >= cfg.reflect.autoToolSteps;
+      if (prev && Date.now() - prev.at < cfg.reflect.quietMinutes * 60000) {
+        if (cfg.log) console.log(`[server-memory] 冷却中（${cfg.reflect.quietMinutes} 分钟内不反思），跳过`);
+        return;
+      }
+      // 轮次间隔：同一个会话里不能连着几轮反复反思。
+      const stPrev = readState(statePathOf(cfg));
+      const curTurn = Number(payload?.turn);
+      const prevTurn = Number(stPrev.lastReflectTurn);
+      if (Number.isFinite(curTurn) && Number.isFinite(prevTurn) && curTurn - prevTurn < cfg.reflect.minTurnsBetween) {
+        if (cfg.log) console.log(`[server-memory] 距上次反思只隔 ${curTurn - prevTurn} 轮（阈值 ${cfg.reflect.minTurnsBetween}），跳过`);
+        return;
+      }
+      const bodyChars = scan.text.replace(/\s+/g, '').length;
+      const auto = scan.toolSteps >= cfg.reflect.autoToolSteps && bodyChars >= cfg.reflect.autoMinChars;
       if (!auto && scan.toolSteps < cfg.reflect.minToolSteps) return;
+      // 走模型判断通道时也要求本轮有点体量，一句话的往返不值得花一次判断
+      if (!auto && bodyChars < cfg.reflect.autoMinChars) return;
       const verdict = auto
         ? { need: true, why: `本轮 ${scan.toolSteps} 步工具，按阈值自动反思`, raw: 'AUTO' }
         : await askModel(agent, scan.text, payload?.signal);
@@ -1295,7 +1597,7 @@ export function apply(ctx, rawConfig = {}) {
           markReflectInjected(verdict.why);
           rec.sent = true;
           const path = statePathOf(cfg);
-          writeState(path, { ...readState(path), lastReflectAt: Date.now(), lastReflectSession: key, lastReflectWhy: verdict.why });
+          writeState(path, { ...readState(path), lastReflectAt: Date.now(), lastReflectSession: key, lastReflectWhy: verdict.why, lastReflectTurn: Number.isFinite(curTurn) ? curTurn : readState(path).lastReflectTurn });
           if (cfg.log) console.log(`[server-memory] ${verdict.raw === 'AUTO' ? '阈值触发' : '模型判断'}要反思（${verdict.why || '无理由'}）→ 已排反思 turn`);
         }
       } else if (cfg.log) {

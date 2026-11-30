@@ -5,6 +5,8 @@
 //  - 上下文被压缩折叠掉 → 不在 → 再注入（压缩后重注入）
 // 不需要额外记状态，也不会在每轮重复塞。
 
+import { redactText } from './guard.js';
+
 export const SNAPSHOT_KIND = 'server-memory';
 export const SNAPSHOT_FORM = 'snapshot';
 
@@ -132,6 +134,9 @@ export function spliceSnapshot(decision, incoming, message) {
 
 // ---------------------------------------------------------------- 关键词召回注入
 export const RECALL_FORM = 'recall';
+/** 本会话写过、后来被压缩挤掉的记忆，用 replay 这个 form 补回来。
+ *  它不属于 reflect/reflect-task/dream，所以会话里走宿主默认折叠，不接管样式（主人定的规矩）。 */
+export const REPLAY_FORM = 'replay';
 
 /** 把「按本轮提问命中的记忆」包成一条 user 消息。 */
 export function recallMessage(text, make) {
@@ -168,20 +173,62 @@ export function latestUserText(messages) {
 }
 
 /** 最近若干条消息的文本，用来判断某条记忆是不是已经在上下文里了（去重）。 */
+/**
+ * 本会话记忆回放：正文按「层级 · 项目」分组，每条截 200 字，末尾带 `id8` 尾巴，
+ * 和召回一样靠 id 判重（下次再压缩掉时还能认出来）。
+ */
+export function buildReplayText(rows) {
+  const out = ['▸ 记忆回放（本会话写过、已被压缩挤掉的）'];
+  for (const r of rows) {
+    const tag = `${r.level}${r.project && r.project !== '全局' ? ` · ${r.project}` : ''}`;
+    const body = redactText(String(r.content ?? '')).text.replace(/\s+/g, ' ').slice(0, 200);
+    out.push(`- [${tag}] ${body} \`${String(r.id).slice(0, 8)}\``);
+  }
+  return out.join('\n');
+}
+
+export function replayMessage(text, make) {
+  if (typeof make !== 'function') return null;
+  return make({ content: [{ type: 'text', text }], source: { kind: SNAPSHOT_KIND, form: REPLAY_FORM, changes: [] } });
+}
+
 export function recentText(messages, n = 16) {
   if (!Array.isArray(messages)) return '';
   return messages.slice(-n).map(textOf).join('\n');
 }
 
 /** 召回注入：拼正文。 */
-export function buildRecallText(hits) {
-  const out = [`▸ 记忆召回（按本轮提问自动命中）`];
+/**
+ * 要点抽取：优先给第一句完整的（多数记忆第一句就是概括），
+ * 第一句太长就按字数截并把尾标点吃掉，避免出现「……，」这种断口。
+ */
+export function briefOf(text, max = 60) {
+  const s = String(text ?? '').replace(/\s+/g, ' ').trim();
+  if (!s) return '';
+  if (s.length <= max) return s;
+  const m = s.match(/^[\s\S]{1,400}?[。！？；!?;]/);
+  const first = (m ? m[0] : s).trim();
+  if (first.length >= 20 && first.length <= max) return first;
+  return `${s.slice(0, max).replace(/[，、；,;]+$/, '')}…`;
+}
+
+/**
+ * 召回注入：默认「要点模式」——每条只给一句要点 + id8，正文按需 mem_read。
+ * 参考 Cairn 的 digest 模式与 Puppet 的要点层：注入是每轮固定成本，
+ * 744 字的 3 条压到 240 字，省 68%，而模型真要细节用 mem_read 一次就够。
+ */
+export function buildRecallText(hits, opts = {}) {
+  const brief = opts.brief !== false;
+  const max = Number(opts.briefChars ?? 60);
+  const out = [brief ? '▸ 记忆召回（按本轮提问要点；细节用 mem_read 取全文）' : '▸ 记忆召回（按本轮提问自动命中）'];
   for (const h of hits) {
     const r = h.row;
-    const body = String(r.content ?? '').replace(/\s+/g, ' ').trim();
-    // 每条压到 200 字：注入是每轮付的固定成本，正文细节需要时还有 mem_read。
-    out.push(`- [${r.level}${r.project && r.project !== '全局' ? ` · ${r.project}` : ''}] ${body.slice(0, 200)} \`${String(r.id).slice(0, 8)}\``);
+    const body = redactText(String(r.content ?? '')).text.replace(/\s+/g, ' ').trim();
+    const shown = brief ? briefOf(body, max) : body.slice(0, 200);
+    out.push(`- [${r.level}${r.project && r.project !== '全局' ? ` · ${r.project}` : ''}] ${shown} \`${String(r.id).slice(0, 8)}\``);
   }
-  out.push('', '（这些是按关键词命中的旧记录，只作参考；与当前结论冲突时以现在的事实为准。）');
+  out.push('', brief
+    ? '（要点式注入：只作参考，与现在的事实冲突以现结论为准；要全文就 mem_read 那个 id。）'
+    : '（这些是按关键词命中的旧记录，只作参考；与当前结论冲突时以现在的事实为准。）');
   return out.join('\n');
 }

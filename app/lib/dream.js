@@ -37,6 +37,7 @@ export function runDream(store, opts = {}) {
       if (!dryRun) {
         store.update(lv, r.id, {
           status: 'archived',
+          superseded_by: twin.id,
           title: `${r.title ?? ''} [merged→${String(twin.id).slice(0, 8)}]`.trim(),
         });
       }

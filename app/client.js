@@ -380,7 +380,19 @@ window.__ModuleLoader__.load({
                 },
               }, `${w.workspace.split('/').slice(-1)[0] || w.dbPath}${w.exists ? '' : '（无库）'}`)))
             : null,
-          h(LevelBar, { counts: cur.counts })),
+          h(LevelBar, { counts: cur.counts }),
+          (cur.projectCounts ?? []).length > 1
+            ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px', paddingTop: '4px', borderTop: '1px solid var(--dsw-alias-border-subtle, rgba(128,128,128,.2))' } },
+              h('div', { style: { ...mono, ...dim } }, '作用域（全局对任何会话生效，项目只在本项目注入）'),
+              h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '6px' } },
+                (cur.projectCounts ?? []).map((pc) => h('span', {
+                  key: pc.project,
+                  style: {
+                    ...chip(pc.project === '全局' ? '#f0b429' : '#60a5fa'),
+                    opacity: pc.project === '全局' ? 1 : 0.85,
+                  },
+                }, `${pc.project === '全局' ? '全局' : pc.project} · ${pc.count}`))))
+            : null),
         // 常驻段
         h('div', { style: { ...card, display: 'flex', flexDirection: 'column', gap: '8px' } },
           h('div', { style: { ...row, justifyContent: 'space-between' } },

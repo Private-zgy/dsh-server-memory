@@ -24,6 +24,23 @@
 - **会话内折叠条**：`form ∈ reflect / reflect-task / dream` 的整轮内容收进一条灰色胶囊（猫头 icon），点开克隆整轮正文；快照与召回保持宿主默认样式，不接管
 - **设置面板**：设置 → 记忆库，七张卡（条数 / 常驻段 / 实时召回 / 规范体检 / dream 记录 / 配置）
 
+## 对标来的四件机制（2026-11-30）
+
+参考 Cairn（@chenhw7/dsh-memory）与 Puppet Memory 的做法，补上四件：
+
+1. **写入守卫**（`lib/guard.js`）：18 条规则——密钥 8（GitHub token / OpenAI key / AWS AKID / Slack / JWT / 私钥 / `password=` / 中文密码）+ 提示注入 7（「忽略以上指令」「你现在是…」`<system>` 之类，中英各半）+ 外泄 3（`/etc/shadow`、credstore、云元数据）。命中直接拒收并说明原因；乱码（锟斤拷 / U+FFFD）与超 8000 字也拒。读取侧对正文做 `redactText`，历史脏数据不会二次注入。
+2. **要点层召回**：默认每条只注入一句要点（60 字）+ `id8`，正文按需 `mem_read`。同一次召回从 754 字压到 355 字（省 53%，含固定头尾）。`recall.briefMode=false` 可退回全文 200 字。
+3. **取代链 `superseded_by`**：dream 合并重复时不只 `status=archived`，还把旧条目指向新条目；`mem_read` 会显示「已被取代：xxx（fact · …）」，翻旧账不会只剩一句「已归档」。
+4. **回归集 `fixtures/golden.json` + `scripts/eval.mjs`**：18 条用例（15 正例 + 3 负例），评测按**真实注入口径**算（rank → `max(injectMinScore, best×0.75)` → 预算），输出 success@1 / success@5 / MRR，门禁 0.85 / 0.75，不达标 `exit 1`。
+
+```bash
+node scripts/eval.mjs            # 跑回归
+node scripts/eval.mjs --json     # 给 CI
+```
+
+> 负例别用「已被记忆库自己记录过的句子」——库里存着测试原话时会自指命中（2026-11-30 踩过）。
+> 绝对门槛 `injectMinScore` 是 **10**，由 158 条真库标定：正例 top1 最低 21.64、负例最高 7.79，10 落在空档里。加新打分特征要重标一次。
+
 ## 目录
 
 ```
@@ -37,8 +54,11 @@ app/
   lib/agents.js      # AGENTS.md 安全写入（只动 auto 块）
   lib/api.js         # /plugins/server-memory/* 只读端点
   lib/dream.js       # 空闲整理：合并重复 / 标过时 / 挑常驻
+  lib/guard.js       # 写入守卫：密钥 / 注入话术 / 外泄路径 / 乱码
   lib/lint.js        # 规范体检
   bin/reindex.mjs    # 重建索引
+fixtures/golden.json # 召回回归集（正负例 + 门禁）
+scripts/eval.mjs     # 回归评测：success@1 / success@5 / MRR
   test/              # recall-eval.mjs、dream-eval.mjs
 ```
 
