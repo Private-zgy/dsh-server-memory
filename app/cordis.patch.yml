@@ -1,0 +1,6 @@
+- insert:
+    - id: server-memory
+      name: dsh-server-memory
+      config:
+        root: /home/zgy/.dsh
+        maxRecall: 40

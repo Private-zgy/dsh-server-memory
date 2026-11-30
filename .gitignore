@@ -1,0 +1,9 @@
+node_modules/
+*.bak-*
+*.bak*
+.bak-*/
+data/
+*.db
+*.db-journal
+*.log
+.DS_Store

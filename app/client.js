@@ -1,0 +1,1090 @@
+// dsh-server-memory v2 — 面板客户端（设置页里的一张卡片）。
+//
+// 只读：所有数据走同源 GET /plugins/server-memory/*（host 侧 lib/api.js）。
+// 样式全部内联 + 主题 token，不注入全局 CSS、不碰 document.body。
+window.__ModuleLoader__.load({
+  id: 'dsh-server-memory',
+  factory(require) {
+    const React = require('react');
+    const h = React.createElement;
+    const { useState, useEffect, useCallback, useMemo, useRef } = React;
+    beat('factory-start');
+
+    const API = '/plugins/server-memory';
+    const LEVEL_LABEL = {
+      soul: '灵魂', user: '主人画像', project: '项目',
+      fact: '事实', lesson: '教训', topic: '话题', rules: '原则',
+    };
+    const LEVEL_COLOR = {
+      soul: '#c084fc', user: '#f472b6', project: '#60a5fa',
+      fact: '#34d399', lesson: '#fbbf24', topic: '#22d3ee', rules: '#f87171',
+    };
+
+    const box = {
+      display: 'flex', flexDirection: 'column', gap: '14px',
+      fontSize: '13px', color: 'var(--dsw-alias-text-primary, #e8e8e8)',
+    };
+    const card = {
+      border: '1px solid var(--dsw-alias-border-subtle, rgba(128,128,128,.28))',
+      borderRadius: '10px', padding: '12px 14px',
+      background: 'var(--dsw-alias-surface-raised, rgba(127,127,127,.06))',
+    };
+    const dim = { color: 'var(--dsw-alias-text-secondary, #9aa0a6)' };
+    const row = { display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' };
+    const btn = {
+      padding: '4px 12px', borderRadius: '7px', cursor: 'pointer', fontSize: '12px',
+      border: '1px solid var(--dsw-alias-border-subtle, rgba(128,128,128,.4))',
+      background: 'transparent', color: 'inherit',
+    };
+    const input = {
+      flex: '1 1 240px', minWidth: '160px', padding: '6px 10px', fontSize: '13px',
+      borderRadius: '7px', outline: 'none',
+      border: '1px solid var(--dsw-alias-border-subtle, rgba(128,128,128,.4))',
+      background: 'var(--dsw-alias-surface-input, rgba(127,127,127,.08))',
+      color: 'inherit',
+    };
+    const chip = (color) => ({
+      display: 'inline-block', padding: '0 7px', borderRadius: '999px', fontSize: '11px',
+      border: `1px solid ${color}`, color, lineHeight: '17px', whiteSpace: 'nowrap',
+    });
+    const mono = { fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontSize: '11px' };
+
+    function get(path) {
+      return fetch(API + path, { headers: { accept: 'application/json' } })
+        .then((r) => r.json())
+        .then((d) => (d && d.error && d.hits === undefined ? Promise.reject(new Error(d.error)) : d));
+    }
+
+    function post(path, body) {
+      return fetch(API + path, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: JSON.stringify(body ?? {}),
+      }).then((r) => r.json()).then((d) => {
+        if (d && d.error) return Promise.reject(new Error(d.error));
+        if (d && d.ok === false) return Promise.reject(new Error(d.reason || '写入失败'));
+        return d;
+      });
+    }
+
+    function fmtBytes(n) {
+      const v = Number(n ?? 0);
+      if (v < 1024) return `${v} B`;
+      if (v < 1024 * 1024) return `${(v / 1024).toFixed(1)} KB`;
+      return `${(v / 1024 / 1024).toFixed(2)} MB`;
+    }
+
+    function fmtTime(ts) {
+      const n = Number(ts);
+      if (!n) return '—';
+      const d = new Date(n);
+      const p = (x) => String(x).padStart(2, '0');
+      return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+    }
+
+    // ------------------------------------------------------------ 结构块
+
+    function LevelBar({ counts }) {
+      const order = ['rules', 'fact', 'lesson', 'topic', 'project', 'user', 'soul'];
+      const rows = order.map((lv) => {
+        const m = counts?.[lv] ?? {};
+        const active = Number(m.active ?? 0);
+        const other = Object.entries(m).filter(([k]) => k !== 'active').reduce((a, [, v]) => a + Number(v), 0);
+        return { lv, active, other };
+      }).filter((r) => r.active + r.other > 0);
+      const max = Math.max(1, ...rows.map((r) => r.active + r.other));
+      return h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+        rows.map((r) => h('div', { key: r.lv, style: { ...row, gap: '8px', flexWrap: 'nowrap' } },
+          h('span', { style: { ...mono, width: '52px', ...dim } }, LEVEL_LABEL[r.lv] ?? r.lv),
+          h('div', {
+            style: {
+              flex: '1 1 auto', height: '9px', borderRadius: '999px', overflow: 'hidden',
+              background: 'rgba(127,127,127,.16)', display: 'flex',
+            },
+          },
+          h('div', { style: { width: `${(r.active / max) * 100}%`, background: LEVEL_COLOR[r.lv] ?? '#888' } }),
+          h('div', { style: { width: `${(r.other / max) * 100}%`, background: 'rgba(127,127,127,.35)' } })),
+          h('span', { style: { ...mono, width: '62px', textAlign: 'right' } },
+            `${r.active}${r.other ? ` +${r.other}` : ''}`))));
+    }
+
+    function Hit({ item, showScore }) {
+      const kw = (item.keywords ?? []).slice(0, 6);
+      return h('div', {
+        style: {
+          padding: '8px 0', borderTop: '1px dashed var(--dsw-alias-border-subtle, rgba(128,128,128,.22))',
+          display: 'flex', flexDirection: 'column', gap: '3px',
+        },
+      },
+      h('div', { style: row },
+        h('span', { style: chip(LEVEL_COLOR[item.level] ?? '#888') }, LEVEL_LABEL[item.level] ?? item.level),
+        h('span', { style: { fontWeight: 600 } }, item.title || '(无标题)'),
+        item.resident ? h('span', { style: chip('#a3e635') }, '常驻') : null,
+        item.status !== 'active' ? h('span', { style: { ...mono, ...dim } }, item.status) : null,
+        h('span', { style: { ...mono, ...dim } }, `imp ${item.importance}`),
+        showScore && item.score !== undefined
+          ? h('span', { style: { ...mono, color: '#fbbf24' } }, `score ${Number(item.score).toFixed(2)}`) : null,
+        h('span', { style: { ...mono, ...dim, marginLeft: 'auto' } }, fmtTime(item.updated_at)),
+        h('span', { style: { ...mono, ...dim, opacity: 0.7 } }, String(item.id).slice(0, 12))),
+      h('div', { style: { lineHeight: '1.55' } }, item.snippet || ''),
+      kw.length
+        ? h('div', { style: { ...row, gap: '5px' } },
+          kw.map((k, i) => h('span', { key: `${k}-${i}`, style: { ...mono, ...dim, opacity: 0.85 } }, `#${k}`)))
+        : null);
+    }
+
+    // ------------------------------------------------------------ 体检
+
+    function LintCard({ ws }) {
+      const [data, setData] = useState(null);
+      const [open, setOpen] = useState(false);
+
+      const load = useCallback(() => {
+        get(`/lint?limit=40${ws ? `&ws=${encodeURIComponent(ws)}` : ''}`)
+          .then(setData)
+          .catch((e) => setData({ error: String(e.message ?? e) }));
+      }, [ws]);
+      useEffect(() => { load(); }, [load]);
+
+      if (!data) return h('div', { style: card }, '正在体检…');
+      if (data.error) return h('div', { style: card }, `体检读不到：${data.error}`);
+
+      const codes = data.codes || {};
+      const chips = Object.entries(codes).map(([c, n]) => h('span', {
+        key: c, style: chip(n >= 10 ? '#f87171' : '#fbbf24'),
+      }, `${data.legend?.[c]?.label || c} ${n}`));
+
+      return h('div', { style: { ...card, display: 'flex', flexDirection: 'column', gap: '8px' } },
+        h('div', { style: { ...row, justifyContent: 'space-between' } },
+          h('div', { style: row },
+            h('span', { style: { fontWeight: 600 } }, '规范体检'),
+            h('span', { style: { ...mono, ...dim } },
+              `扫 ${data.scanned ?? 0} 条 · ${data.total ? `${data.total} 条有问题` : '全部合规'}`)),
+          h('div', { style: row },
+            h('button', { style: btn, type: 'button', onClick: load }, '重扫'),
+            data.total ? h('button', { style: btn, type: 'button', onClick: () => setOpen((v) => !v) }, open ? '收起明细' : '看明细') : null)),
+        chips.length ? h('div', { style: row }, chips) : null,
+        open
+          ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px', maxHeight: '300px', overflow: 'auto' } },
+            (data.items ?? []).map((it) => h('div', { key: it.id, style: { ...row, alignItems: 'flex-start', gap: '8px' } },
+              h('span', { style: chip(LEVEL_COLOR[it.level] || '#9aa0a6') }, LEVEL_LABEL[it.level] || it.level),
+              h('div', { style: { display: 'flex', flexDirection: 'column', gap: '2px', flex: '1 1 260px' } },
+                h('span', null, it.title || '(无标题)'),
+                h('span', { style: { ...mono, ...dim } }, `${it.id.slice(0, 10)} · ` +
+                  it.issues.map((x) => `${data.legend?.[x.code]?.label || x.code}${x.msg ? `（${x.msg}）` : ''}`).join('、'))))))
+          : null);
+    }
+
+    // ------------------------------------------------------------ 配置
+
+    const GROUP_LABEL = { recall: '召回', resident: '常驻段', dream: 'dream 整理' };
+
+    function ConfigCard() {
+      const [conf, setConf] = useState(null);
+      const [draft, setDraft] = useState({});
+      const [msg, setMsg] = useState('');
+      const [busy, setBusy] = useState(false);
+
+      const load = useCallback(() => {
+        get('/config')
+          .then((d) => { setConf(d); setDraft({}); })
+          .catch((e) => setMsg(`读配置失败：${e.message ?? e}`));
+      }, []);
+      useEffect(() => { load(); }, [load]);
+
+      if (!conf) return h('div', { style: card }, '正在读配置…');
+
+      const dirty = Object.keys(draft).length > 0;
+      const valueOf = (g, k) => ((draft[g] && k in draft[g]) ? draft[g][k] : conf.effective?.[g]?.[k]);
+      const setField = (g, k, v) => setDraft((d) => ({ ...d, [g]: { ...(d[g] || {}), [k]: v } }));
+      const save = () => {
+        setBusy(true); setMsg('');
+        post('/config', draft)
+          .then((d) => {
+            setMsg(`已写入 ${(d.applied || []).join('、')}，下一轮起生效${d.backup ? '（旧文件已备份）' : ''}`);
+            load();
+          })
+          .catch((e) => setMsg(`保存失败：${e.message ?? e}`))
+          .finally(() => setBusy(false));
+      };
+
+      const groups = Object.keys(conf.spec || {}).map((g) => h('div', {
+        key: g, style: { display: 'flex', flexDirection: 'column', gap: '6px' },
+      },
+      h('div', { style: { ...mono, fontWeight: 700, ...dim } }, GROUP_LABEL[g] || g),
+      Object.entries(conf.spec[g]).map(([k, spec]) => {
+        const v = valueOf(g, k);
+        const over = (draft[g] && k in draft[g]) || conf.origin?.[g]?.[k] === 'overlay';
+        return h('div', { key: k, style: { ...row, gap: '8px' } },
+          h('span', { style: { width: '168px', flex: '0 0 auto' } }, spec.label || k),
+          spec.type === 'boolean'
+            ? h('input', { type: 'checkbox', checked: !!v, onChange: (e) => setField(g, k, e.target.checked) })
+            : spec.type === 'enum'
+              ? h('select', {
+                style: { ...input, flex: '0 1 148px' },
+                value: String(v ?? ''),
+                onChange: (e) => setField(g, k, e.target.value),
+              }, (spec.values || []).map((ov) => h('option', { key: ov, value: ov }, ov)))
+              : h('input', {
+              type: 'number',
+              style: { ...input, flex: '0 1 108px', minWidth: '78px' },
+              value: v, min: spec.min, max: spec.max, step: spec.step,
+              onChange: (e) => setField(g, k, e.target.value === '' ? 0 : Number(e.target.value)),
+            }),
+          h('span', { style: { ...mono, ...dim, flex: '1 1 190px' } }, spec.hint || ''),
+          over ? h('span', { style: chip('#fbbf24') }, '已改') : null);
+      })));
+
+      return h('div', { style: { ...card, display: 'flex', flexDirection: 'column', gap: '10px' } },
+        h('div', { style: { ...row, justifyContent: 'space-between' } },
+          h('div', { style: { display: 'flex', flexDirection: 'column', gap: '2px' } },
+            h('div', { style: { fontWeight: 600 } }, '配置'),
+            h('div', { style: { ...mono, ...dim, wordBreak: 'break-all' } },
+              `${conf.path}${conf.exists ? ` · ${fmtBytes(conf.bytes)}` : ' · 还没建，保存时生成'}`)),
+          h('div', { style: row },
+            dirty ? h('button', { style: btn, type: 'button', onClick: () => setDraft({}) }, '撤销改动') : null,
+            h('button', {
+              style: { ...btn, opacity: dirty && !busy ? 1 : 0.45, cursor: dirty && !busy ? 'pointer' : 'default' },
+              type: 'button',
+              onClick: dirty && !busy ? save : undefined,
+            }, busy ? '保存中…' : '保存并生效'))),
+        h('div', { style: { ...mono, ...dim } },
+          '只写 overlay 文件，不碰 cordis.patch.yml；保存后下一轮就按新门槛召回，不用重启 dsh。'),
+        ...groups,
+        msg ? h('div', { style: { ...mono, color: msg.includes('失败') ? '#f87171' : '#34d399' } }, msg) : null);
+    }
+
+    // ------------------------------------------------------------ 主组件
+
+    // 反思：meow 当年在会话里塞「记忆反思任务进行中…」，我们保留同样的观感，
+    // 额外给一个「立即反思一次」——不用等 6 小时，按一下就下一轮注入。
+    function ReflectCard() {
+      const [st, setSt] = useState(null);
+      const [msg, setMsg] = useState('');
+      const pull = useCallback(() => {
+        fetch(`${API}/stats`, { headers: { accept: 'application/json' } })
+          .then((r) => r.json())
+          .then((d) => setSt(d))
+          .catch(() => {});
+      }, []);
+      useEffect(() => { pull(); }, [pull]);
+      const bump = () => {
+        setMsg('排队中…');
+        fetch(`${API}/reflect`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })
+          .then((r) => r.json())
+          .then((d) => setMsg(d.ok ? '已排队：下一轮对话就会注入「记忆反思任务进行中…」' : `失败：${d.note || d.error}`))
+          .catch((e) => setMsg(`失败：${e?.message ?? e}`));
+      };
+      const r = st?.reflect;
+      const mode = r?.mode === 'interval' ? `每 ${r?.hours} 小时`
+        : r?.mode === 'both' ? `每轮判断 + 每 ${r?.hours} 小时兜底`
+        : '每轮结束由模型判断';
+      const j = r?.lastJudge;
+      return h('div', { style: { ...card, display: 'flex', flexDirection: 'column', gap: '8px' } },
+        h('div', { style: row },
+          h('span', { style: { fontWeight: 600 } }, '反思'),
+          h('span', { style: { ...mono, ...dim } },
+            r ? `${mode} · 上次 ${r.lastAt ? fmtTime(r.lastAt) : '从没'}` : '读不到状态'),
+          h('button', { style: { ...btn, marginLeft: 'auto' }, type: 'button', onClick: bump }, '立即反思一次')),
+        h('div', { style: { ...mono, ...dim } },
+          r?.forced ? '已排队：下一轮对话会注入反思提示。'
+            : (r?.mode === 'interval' ? `到点会在会话里出现「▸ 记忆反思任务进行中…」。`
+              : `每轮有实质进展时问一次模型（≥${r?.judge?.minToolSteps ?? 2} 步工具、同会话间隔 ≥${r?.judge?.quietMinutes ?? 10} 分钟），它说要记才排反思 turn。`)),
+        j ? h('div', { style: { ...mono, ...dim } },
+          `上次判断 ${fmtTime(j.at)}：${j.need ? '要记' : '不用'}${j.why ? ` · ${j.why}` : ''}${j.sent ? ' → 已排反思 turn' : ''}`) : null,
+        msg ? h('div', { style: { ...mono } }, msg) : null);
+    }
+
+    function MemoryPanel() {
+      const [stats, setStats] = useState(null);
+      const [ws, setWs] = useState('');
+      const [q, setQ] = useState('');
+      const [hits, setHits] = useState(null);
+      const [busy, setBusy] = useState(false);
+      const [err, setErr] = useState('');
+      const [agents, setAgents] = useState(null);
+
+      const load = useCallback(() => {
+        setBusy(true);
+        setErr('');
+        get('/stats').then((d) => {
+          setStats(d);
+          setWs((cur) => cur || (d.target && d.target.dbPath) || '');
+        }).catch((e) => setErr(String(e.message ?? e))).finally(() => setBusy(false));
+      }, []);
+
+      useEffect(() => { load(); }, [load]);
+
+      useEffect(() => {
+        if (!q.trim()) { setHits(null); return undefined; }
+        let alive = true;
+        const t = setTimeout(() => {
+          const suffix = `&q=${encodeURIComponent(q.trim())}&limit=40${ws ? `&ws=${encodeURIComponent(ws)}` : ''}`;
+          get(`/list?status=active${suffix}`)
+            .then((d) => { if (alive) setHits(d); })
+            .catch((e) => { if (alive) setErr(String(e.message ?? e)); });
+        }, 220);
+        return () => { alive = false; clearTimeout(t); };
+      }, [q, ws]);
+
+      const listAll = useCallback(() => {
+        const suffix = `&limit=60${ws ? `&ws=${encodeURIComponent(ws)}` : ''}`;
+        get(`/list?status=active${suffix}`)
+          .then((d) => setHits(d))
+          .catch((e) => setErr(String(e.message ?? e)));
+      }, [ws]);
+
+      const showAgents = useCallback(() => {
+        if (agents) { setAgents(null); return; }
+        get('/agents').then(setAgents).catch((e) => setErr(String(e.message ?? e)));
+      }, [agents]);
+
+      const total = useMemo(() => {
+        if (!stats) return 0;
+        const cur = (stats.workspaces ?? []).find((w) => w.dbPath === ws) ?? stats.target ?? {};
+        return Number(cur.total ?? 0);
+      }, [stats, ws]);
+
+      const cur = useMemo(() => {
+        if (!stats) return {};
+        return (stats.workspaces ?? []).find((w) => w.dbPath === ws) ?? stats.target ?? {};
+      }, [stats, ws]);
+
+      if (!stats) {
+        return h('div', { style: box },
+          h('div', { style: card }, err ? `读不到记忆库：${err}` : '正在读记忆库…'));
+      }
+
+      return h('div', { style: box },
+        // 概览
+        h('div', { style: { ...card, display: 'flex', flexDirection: 'column', gap: '10px' } },
+          h('div', { style: { ...row, justifyContent: 'space-between' } },
+            h('div', { style: { display: 'flex', flexDirection: 'column', gap: '2px' } },
+              h('div', { style: { fontSize: '15px', fontWeight: 700 } }, '记忆库'),
+              h('div', { style: { ...mono, ...dim } }, cur.dbPath || '(未配置库)')),
+            h('div', { style: row },
+              h('span', { style: { ...mono, ...dim } }, busy ? '读取中…' : `共 ${total} 条`),
+              h('button', { style: btn, onClick: load, type: 'button' }, '刷新'))),
+          (stats.workspaces ?? []).length > 1
+            ? h('div', { style: row },
+              h('span', { style: { ...mono, ...dim } }, '工作区'),
+              (stats.workspaces ?? []).map((w) => h('button', {
+                key: w.dbPath,
+                type: 'button',
+                onClick: () => { setWs(w.dbPath); setHits(null); },
+                style: {
+                  ...btn,
+                  borderColor: w.dbPath === ws ? 'var(--dsw-alias-accent, #60a5fa)' : 'var(--dsw-alias-border-subtle, rgba(128,128,128,.4))',
+                  color: w.dbPath === ws ? 'var(--dsw-alias-accent, #60a5fa)' : 'inherit',
+                  opacity: w.exists ? 1 : 0.55,
+                },
+              }, `${w.workspace.split('/').slice(-1)[0] || w.dbPath}${w.exists ? '' : '（无库）'}`)))
+            : null,
+          h(LevelBar, { counts: cur.counts })),
+        // 常驻段
+        h('div', { style: { ...card, display: 'flex', flexDirection: 'column', gap: '8px' } },
+          h('div', { style: { ...row, justifyContent: 'space-between' } },
+            h('span', { style: { fontWeight: 600 } }, '常驻段（AGENTS.md）'),
+            h('button', { style: btn, onClick: showAgents, type: 'button' }, agents ? '收起原文' : '看原文')),
+          h('div', { style: { ...mono, ...dim, wordBreak: 'break-all' } },
+            `${stats.agentsPath} · ${fmtBytes(stats.resident?.total)}`),
+          h('div', { style: row },
+            (stats.resident?.sections ?? []).map((s) => h('span', { key: s.num, style: chip('#60a5fa') },
+              `§${s.num} ${s.title} · ${fmtBytes(s.bytes)} · ${s.lines} 行`))),
+          agents
+            ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px', maxHeight: '320px', overflow: 'auto' } },
+              (agents.sections ?? []).map((s) => h('div', { key: s.num },
+                h('div', { style: { ...mono, fontWeight: 700 } }, `§${s.num}. ${s.title}`),
+                h('pre', { style: { ...mono, whiteSpace: 'pre-wrap', margin: '4px 0 0', lineHeight: '1.5' } }, s.body))))
+            : null),
+        h(LintCard, { ws }),
+        // 召回
+        h('div', { style: { ...card, display: 'flex', flexDirection: 'column', gap: '8px' } },
+          h('div', { style: row },
+            h('input', {
+              style: input,
+              value: q,
+              placeholder: '试着搜一句话，比如「订阅 没生效」「restic 备份」',
+              onChange: (e) => setQ(e.target.value),
+            }),
+            h('button', { style: btn, onClick: listAll, type: 'button' }, '最近改的')),
+          h('div', { style: { ...mono, ...dim } },
+            q.trim()
+              ? `召回「${q.trim()}」· ${hits ? hits.hits.length : 0} 命中 / 候选 ${hits ? hits.total : '…'} · 门槛 minHits ${stats.config?.recall?.minHits} minCoverage ${stats.config?.recall?.minCoverage}`
+              : '上面随便敲几个字就会实时召回（走的是给模型用的同一套打分）。'),
+          hits
+            ? h('div', null, hits.hits.length
+              ? hits.hits.map((item) => h(Hit, { key: item.id, item, showScore: !!hits.scored }))
+              : h('div', { style: { ...dim, padding: '6px 0' } }, '没命中——库里确实没这条，或者换个说法。'))
+            : null),
+        // dream
+        h('div', { style: { ...card, display: 'flex', flexDirection: 'column', gap: '8px' } },
+          h('div', { style: row },
+            h('span', { style: { fontWeight: 600 } }, 'dream 整理记录'),
+            h('span', { style: { ...mono, ...dim } },
+              `空闲 ${stats.config?.dream?.idleMinutes} 分钟自动跑 · 合并阈值 ${stats.config?.dream?.mergeThreshold}`)),
+          (stats.dream ?? []).length
+            ? (stats.dream ?? []).map((d, i) => h('div', { key: i, style: { ...row, gap: '8px' } },
+              h('span', { style: { ...mono, ...dim, width: '128px' } }, fmtTime(d.run_at)),
+              h('span', null, d.summary),
+              d.note ? h('span', { style: { ...mono, ...dim } }, d.note) : null))
+            : h('div', { style: { ...dim } }, '还没跑过（或这个库没有 dream_log）。'),
+          (stats.dreamLegacy ?? 0) > 0
+            ? h('div', { style: { ...mono, ...dim } },
+              `另有 ${stats.dreamLegacy} 条 meow 时代的老记录（英文 summary）已隐藏，不影响数据。`)
+            : null),
+        h(ReflectCard, { key: 'reflect' }),
+        h(ConfigCard, { key: 'config' }),
+        err ? h('div', { style: { ...mono, color: '#f87171' } }, `错误：${err}`) : null);
+    }
+
+    // ------------------------------------------------------------ 会话内胶囊
+    // 输入框下面那一行小字：一眼看到插件活着没有、这轮召回了几条。
+    function relTime(ts) {
+      if (!ts) return '—';
+      const s = Math.max(0, Math.round((Date.now() - ts) / 1000));
+      if (s < 60) return `${s} 秒前`;
+      if (s < 3600) return `${Math.round(s / 60)} 分钟前`;
+      if (s < 86400) return `${Math.round(s / 3600)} 小时前`;
+      return `${Math.round(s / 86400)} 天前`;
+    }
+
+    function MemoryChip({ sessionId }) {
+      const [st, setSt] = useState(null);
+      const [open, setOpen] = useState(false);
+      const [err, setErr] = useState('');
+
+      const pull = useCallback(() => {
+        const qs = new URLSearchParams({ session: String(sessionId ?? '') });
+        fetch(`${API}/status?${qs}`, { headers: { accept: 'application/json' } })
+          .then((r) => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); })
+          .then((d) => { setSt(d); setErr(''); })
+          .catch((e) => setErr(String(e?.message ?? e)));
+      }, [sessionId]);
+
+      useEffect(() => {
+        pull();
+        const t = setInterval(pull, 10000);
+        return () => clearInterval(t);
+      }, [pull]);
+
+      const entry = st?.entry ?? null;
+      const age = entry?.at ? Date.now() - entry.at : null;
+      const dot = err || (st && !st.live) ? '#ef4444'
+        : age != null && age < 90e3 ? '#34d399'
+          : entry ? '#fbbf24' : '#9aa0a6';
+      const rf = st?.reflect ?? { phase: 'idle' };
+      const bits = ['记忆', st?.total ? String(st.total) : (err ? '断开' : '…')];
+      if (entry?.recall) bits.push(`召回 ${entry.recall}`);
+      if (entry?.snapshot) bits.push('快照');
+      if (entry?.reflect) bits.push('反思');
+      // 反思投递态盖过普通文案：进行中/已完成单独一行，像 meow 的 notice.reflect.*。
+      const reflectLine = rf.phase === 'running'
+        ? `▸ 记忆反思任务进行中…${rf.why ? `（${rf.why}）` : ''}`
+        : rf.phase === 'done'
+          ? `▸ 记忆反思任务已完成${rf.writtenLevel ? `（写入 ${rf.writtenLevel}）` : ''}`
+          : '';
+      if (rf.phase === 'running') bits.push('反思中');
+      if (rf.phase === 'done') bits.push('已反思');
+
+      return h('div', {
+        style: { display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '6px', margin: '2px 0 6px' },
+      },
+        h('button', {
+          type: 'button',
+          onClick: () => setOpen((v) => !v),
+          title: err ? `取不到状态：${err}` : '记忆插件运行状态（点开看明细）',
+          style: {
+            display: 'inline-flex', alignItems: 'center', gap: '7px',
+            padding: '4px 12px', borderRadius: '999px', cursor: 'pointer',
+            border: '1px solid transparent',
+            background: 'transparent',
+            color: 'var(--dsw-alias-label-tertiary, rgba(127,127,127,.8))',
+            fontSize: '11px', lineHeight: '16px', opacity: 0.7,
+          },
+        },
+          h('span', {
+            style: {
+              width: '8px', height: '8px', borderRadius: '50%', background: dot,
+              boxShadow: 'none',
+            },
+          }),
+          h('span', null, bits.join(' · ')),
+          h('span', { style: { opacity: 0.6, fontSize: '10px' } }, open ? '▲' : '▼'),
+          h('span', { style: { opacity: 0.55, fontSize: '10px' } }, st?.uptimeMs != null ? `· ${Math.max(1, Math.round(st.uptimeMs / 60000))}m` : '')),
+        reflectLine
+          ? h('div', {
+            style: {
+              fontSize: '11px', lineHeight: '16px', opacity: 0.7,
+              color: 'var(--dsw-alias-label-tertiary, rgba(127,127,127,.8))',
+            },
+          }, reflectLine)
+          : null,
+        open ? h('div', { style: { ...card, fontSize: '11px', padding: '8px 12px', minWidth: '300px' } },
+          h('div', { style: { ...mono, wordBreak: 'break-all' } }, `库 ${st?.dbPath || '—'}`),
+          h('div', { style: { ...mono, ...dim, wordBreak: 'break-all' } }, `工作区 ${st?.workspace || '—'}`),
+          h('div', { style: { ...mono } },
+            st?.uptimeMs != null ? `进程已跑 ${Math.max(1, Math.round(st.uptimeMs / 60000))} 分钟` : '进程态未知（接口没回）',
+            st?.bootAt ? ` · 起于 ${new Date(st.bootAt).toLocaleTimeString()}` : ''),
+          h('div', { style: { ...mono } },
+            entry
+              ? `本会话第 ${entry.turns} 次注入 · 召回 ${entry.recall || 0} 条 · ${relTime(entry.at)}`
+              : '本会话还没有注入记录（说句话就会触发）'),
+          err ? h('div', { style: { ...mono, color: '#ef4444' } }, `错误 ${err}`) : null,
+          h('div', { style: { ...mono, ...dim } }, '全部明细：左下齿轮 → 记忆库'),
+        ) : null);
+    }
+
+
+    function flatText(content) {
+      if (typeof content === 'string') return content;
+      if (Array.isArray(content)) return content.map(flatText).filter(Boolean).join('\n');
+      if (content && typeof content === 'object') {
+        if (typeof content.text === 'string') return content.text;
+        for (const k of ['content', 'blocks', 'parts', 'value']) {
+          if (content[k]) {
+            const t = flatText(content[k]);
+            if (t) return t;
+          }
+        }
+      }
+      return '';
+    }
+
+    function clockOf(v) {
+      const d = new Date(typeof v === 'number' ? v : String(v ?? ''));
+      if (Number.isNaN(d.getTime())) return '';
+      const p = (n) => String(n).padStart(2, '0');
+      return `${p(d.getHours())}:${p(d.getMinutes())}`;
+    }
+
+    // ── 会话流里的折叠条：宿主把插件注入画成「收到执行请求」，我们接管成自己的样子 ──
+    // 做法照喵记忆（meow-memory 的 MemoryFoldDock）：dock 里放一个隐藏哨兵，找到
+    // [data-conversation-scroll] 后按 chat 快照里的 server-memory 消息 key 往 DOM 插
+    // 一条金色折叠条，并把宿主那条原生行隐藏（data-sm-folded）。
+    const SM_FOLD_ATTR = 'data-sm-folded';
+    const SM_ANCHOR_ATTR = 'data-sm-anchor';
+    const SM_BODY_ATTR = 'data-sm-body';
+    const SM_CSS_ID = 'server-memory-fold-css';
+    // 视觉照喵记忆（meow client.ts:201-232）：一条灰色细胶囊，展开是同一色系的浅灰卡。
+    // 不再给 reflect / snapshot / recall 配金/蓝/青——主人要的是和会话本体一个调子。
+    const SM_CSS = `
+[${SM_FOLD_ATTR}="true"]{display:none!important}
+[${SM_ANCHOR_ATTR}]{display:block;width:calc(100% + 24px);margin:6px -12px;box-sizing:border-box}
+[${SM_ANCHOR_ATTR}]>button{display:flex;align-items:center;justify-content:center;
+ width:100%;min-height:40px;margin:0;padding:9px 20px;box-sizing:border-box;
+ font-family:inherit;font-size:12.5px;line-height:1.5;text-align:center;cursor:pointer;
+ color:var(--dsw-alias-label-secondary,rgba(127,127,127,.9));
+ background:rgba(127,127,127,.07);border:1px solid rgba(127,127,127,.14);
+ border-radius:999px;transition:background .15s ease}
+[${SM_ANCHOR_ATTR}]>button::before{content:'';flex:0 0 auto;width:20px;height:20px;
+ margin-right:8px;background-color:currentColor;opacity:.72;
+ -webkit-mask:url("data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%20100%20100%22%20width%3D%22100%22%20height%3D%22100%22%3E%20%3Cpath%20d%3D%22M%2041%2024%20Q%2050%2021.5%2C%2059%2024%20C%2063%2018%2C%2066.5%2015.5%2C%2068.5%2016.5%20C%2071%2017.8%2C%2072%2025%2C%2072%2033%20C%2075.5%2038%2C%2076.5%2046%2C%2073.5%2052.5%20C%2077.5%2061%2C%2078%2073%2C%2073%2079.5%20C%2069.5%2083.5%2C%2064%2084%2C%2058%2084%20L%2042%2084%20C%2036%2084%2C%2030.5%2083.5%2C%2027%2079.5%20C%2022%2073%2C%2022.5%2061%2C%2026.5%2052.5%20C%2023.5%2046%2C%2024.5%2038%2C%2028%2033%20C%2028%2025%2C%2029%2017.8%2C%2031.5%2016.5%20C%2033.5%2015.5%2C%2037%2018%2C%2041%2024%20Z%22%20fill%3D%22none%22%20style%3D%22fill%3Anone%22%20stroke%3D%22%23000%22%20stroke-width%3D%223.8%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%2F%3E%20%3Cpath%20d%3D%22M%2075.8%2073.5%20C%2075%2067.5%2C%2068.5%2065.5%2C%2064.5%2069%20C%2061.5%2071.8%2C%2062.5%2076.8%2C%2066.2%2077.8%20C%2069%2078.5%2C%2071%2076.5%2C%2070.5%2074.2%22%20fill%3D%22none%22%20style%3D%22fill%3Anone%22%20stroke%3D%22%23000%22%20stroke-width%3D%223.8%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%2F%3E%20%3Cpath%20d%3D%22M%2036.5%2039%20Q%2040%2040.5%2C%2042%2042.2%20Q%2039.5%2042.8%2C%2036.2%2044%22%20fill%3D%22none%22%20style%3D%22fill%3Anone%22%20stroke%3D%22%23000%22%20stroke-width%3D%223.4%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%2F%3E%20%3Cpath%20d%3D%22M%2063.5%2039%20Q%2060%2040.5%2C%2058%2042.2%20Q%2060.5%2042.8%2C%2063.8%2044%22%20fill%3D%22none%22%20style%3D%22fill%3Anone%22%20stroke%3D%22%23000%22%20stroke-width%3D%223.4%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%2F%3E%20%3Cpath%20d%3D%22M%2048.6%2043.8%20L%2051.4%2043.8%20L%2050%2045.4%20Z%22%20fill%3D%22%23000%22%20stroke%3D%22%23000%22%20stroke-width%3D%221.4%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%2F%3E%20%3Cpath%20d%3D%22M%2045.6%2046.8%20C%2046%2049.5%2C%2049.6%2049.5%2C%2050%2046.5%20C%2050.4%2049.5%2C%2054%2049.5%2C%2054.4%2046.8%22%20fill%3D%22none%22%20style%3D%22fill%3Anone%22%20stroke%3D%22%23000%22%20stroke-width%3D%222.8%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%2F%3E%20%3Cpath%20d%3D%22M%2019.5%2042%20L%2030.2%2044.2%22%20fill%3D%22none%22%20style%3D%22fill%3Anone%22%20stroke%3D%22%23000%22%20stroke-width%3D%223.2%22%20stroke-linecap%3D%22round%22%2F%3E%20%3Cpath%20d%3D%22M%2020.5%2051%20L%2030.5%2048%22%20fill%3D%22none%22%20style%3D%22fill%3Anone%22%20stroke%3D%22%23000%22%20stroke-width%3D%223.2%22%20stroke-linecap%3D%22round%22%2F%3E%20%3Cpath%20d%3D%22M%2080.5%2042%20L%2069.8%2044.2%22%20fill%3D%22none%22%20style%3D%22fill%3Anone%22%20stroke%3D%22%23000%22%20stroke-width%3D%223.2%22%20stroke-linecap%3D%22round%22%2F%3E%20%3Cpath%20d%3D%22M%2079.5%2051%20L%2069.5%2048%22%20fill%3D%22none%22%20style%3D%22fill%3Anone%22%20stroke%3D%22%23000%22%20stroke-width%3D%223.2%22%20stroke-linecap%3D%22round%22%2F%3E%20%3C%2Fsvg%3E") center/contain no-repeat;
+ mask:url("data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%20100%20100%22%20width%3D%22100%22%20height%3D%22100%22%3E%20%3Cpath%20d%3D%22M%2041%2024%20Q%2050%2021.5%2C%2059%2024%20C%2063%2018%2C%2066.5%2015.5%2C%2068.5%2016.5%20C%2071%2017.8%2C%2072%2025%2C%2072%2033%20C%2075.5%2038%2C%2076.5%2046%2C%2073.5%2052.5%20C%2077.5%2061%2C%2078%2073%2C%2073%2079.5%20C%2069.5%2083.5%2C%2064%2084%2C%2058%2084%20L%2042%2084%20C%2036%2084%2C%2030.5%2083.5%2C%2027%2079.5%20C%2022%2073%2C%2022.5%2061%2C%2026.5%2052.5%20C%2023.5%2046%2C%2024.5%2038%2C%2028%2033%20C%2028%2025%2C%2029%2017.8%2C%2031.5%2016.5%20C%2033.5%2015.5%2C%2037%2018%2C%2041%2024%20Z%22%20fill%3D%22none%22%20style%3D%22fill%3Anone%22%20stroke%3D%22%23000%22%20stroke-width%3D%223.8%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%2F%3E%20%3Cpath%20d%3D%22M%2075.8%2073.5%20C%2075%2067.5%2C%2068.5%2065.5%2C%2064.5%2069%20C%2061.5%2071.8%2C%2062.5%2076.8%2C%2066.2%2077.8%20C%2069%2078.5%2C%2071%2076.5%2C%2070.5%2074.2%22%20fill%3D%22none%22%20style%3D%22fill%3Anone%22%20stroke%3D%22%23000%22%20stroke-width%3D%223.8%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%2F%3E%20%3Cpath%20d%3D%22M%2036.5%2039%20Q%2040%2040.5%2C%2042%2042.2%20Q%2039.5%2042.8%2C%2036.2%2044%22%20fill%3D%22none%22%20style%3D%22fill%3Anone%22%20stroke%3D%22%23000%22%20stroke-width%3D%223.4%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%2F%3E%20%3Cpath%20d%3D%22M%2063.5%2039%20Q%2060%2040.5%2C%2058%2042.2%20Q%2060.5%2042.8%2C%2063.8%2044%22%20fill%3D%22none%22%20style%3D%22fill%3Anone%22%20stroke%3D%22%23000%22%20stroke-width%3D%223.4%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%2F%3E%20%3Cpath%20d%3D%22M%2048.6%2043.8%20L%2051.4%2043.8%20L%2050%2045.4%20Z%22%20fill%3D%22%23000%22%20stroke%3D%22%23000%22%20stroke-width%3D%221.4%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%2F%3E%20%3Cpath%20d%3D%22M%2045.6%2046.8%20C%2046%2049.5%2C%2049.6%2049.5%2C%2050%2046.5%20C%2050.4%2049.5%2C%2054%2049.5%2C%2054.4%2046.8%22%20fill%3D%22none%22%20style%3D%22fill%3Anone%22%20stroke%3D%22%23000%22%20stroke-width%3D%222.8%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%2F%3E%20%3Cpath%20d%3D%22M%2019.5%2042%20L%2030.2%2044.2%22%20fill%3D%22none%22%20style%3D%22fill%3Anone%22%20stroke%3D%22%23000%22%20stroke-width%3D%223.2%22%20stroke-linecap%3D%22round%22%2F%3E%20%3Cpath%20d%3D%22M%2020.5%2051%20L%2030.5%2048%22%20fill%3D%22none%22%20style%3D%22fill%3Anone%22%20stroke%3D%22%23000%22%20stroke-width%3D%223.2%22%20stroke-linecap%3D%22round%22%2F%3E%20%3Cpath%20d%3D%22M%2080.5%2042%20L%2069.8%2044.2%22%20fill%3D%22none%22%20style%3D%22fill%3Anone%22%20stroke%3D%22%23000%22%20stroke-width%3D%223.2%22%20stroke-linecap%3D%22round%22%2F%3E%20%3Cpath%20d%3D%22M%2079.5%2051%20L%2069.5%2048%22%20fill%3D%22none%22%20style%3D%22fill%3Anone%22%20stroke%3D%22%23000%22%20stroke-width%3D%223.2%22%20stroke-linecap%3D%22round%22%2F%3E%20%3C%2Fsvg%3E") center/contain no-repeat}
+[${SM_ANCHOR_ATTR}]>button:hover{background:rgba(127,127,127,.12)}
+[${SM_ANCHOR_ATTR}][data-open="true"]>button{background:rgba(127,127,127,.12);
+ border-color:rgba(127,127,127,.22)}
+[${SM_ANCHOR_ATTR}][data-open="true"]>button::before{opacity:1}
+[${SM_ANCHOR_ATTR}]>[${SM_BODY_ATTR}]{display:none;width:100%;box-sizing:border-box;
+ margin:4px 0 8px;padding:10px 14px;
+ max-height:70vh;overflow-y:auto;background:rgba(127,127,127,.05);
+ border:1px solid rgba(127,127,127,.12);border-radius:12px}
+`;
+
+    function ensureFoldCss() {
+      if (document.getElementById(SM_CSS_ID)) return;
+      const el = document.createElement('style');
+      el.id = SM_CSS_ID;
+      el.textContent = SM_CSS;
+      document.head.appendChild(el);
+    }
+
+    function cssEscape(v) {
+      const s = String(v ?? '');
+      if (window.CSS && typeof window.CSS.escape === 'function') return window.CSS.escape(s);
+      return s.replace(/["\\\]]/g, '\\$&');
+    }
+
+    function foldRoot(sentinel) {
+      const own = sentinel && sentinel.closest ? sentinel.closest('[data-conversation-scroll]') : null;
+      if (own) return own;
+      return document.querySelector('[data-conversation-scroll]') || null;
+    }
+
+    function rowOfKey(root, key, text) {
+      const exact = root.querySelector('[data-chat-flow-key="' + cssEscape(key) + '"]');
+      if (exact) return exact;
+      const head = String(text || '').trim().slice(0, 24);
+      if (!head) return null;
+      const rows = Array.from(root.querySelectorAll('[data-chat-flow-key]'));
+      for (const row of rows) {
+        if ((row.textContent || '').indexOf(head) !== -1) return row;
+      }
+      return null;
+    }
+
+    let foldDiag = '';
+
+    function chatOf(snap) {
+      if (!snap) return null;
+      const cands = [snap.chat, snap, snap.state, snap.snapshot];
+      for (const c of cands) if (c && c.nodes && typeof c.nodes.values === 'function') return c;
+      for (const c of cands) if (c && c.nodes) return c;
+      return null;
+    }
+
+    function turnOf(node) {
+      const loc = node && node.location;
+      if (!loc) return undefined;
+      const t = loc.turn && typeof loc.turn === 'object' ? loc.turn.turn : loc.turn;
+      if (typeof t === 'number') return t;
+      return undefined;
+    }
+
+    function textOfNode(node) {
+      return flatText(((node && node.data) || {}).content || []);
+    }
+
+    function nameOfBlock(b) {
+      if (!b || typeof b !== 'object') return '';
+      if (typeof b.name === 'string') return b.name;
+      if (b.call && typeof b.call.name === 'string') return b.call.name;
+      return '';
+    }
+
+    function countWrites(node, seen, acc) {
+      if (!node || node.kind !== 'tool-call') return;
+      const walk = (b) => {
+        if (!b || typeof b !== 'object') return;
+        if (typeof b.callId === 'string') {
+          if (seen.has(b.callId)) return;
+          seen.add(b.callId);
+        }
+        const name = nameOfBlock(b);
+        if (name === 'mem_remember' || name === 'mem_write') acc.wrote += 1;
+        else if (name === 'mem_update') acc.updated += 1;
+        if (Array.isArray(b.subCalls)) for (const sub of b.subCalls) walk(sub);
+      };
+      const d = node.data || {};
+      walk(d.root || d.call || d);
+    }
+
+    // 照喵记忆的分组方式：一个「记忆 turn」的所有行折成一条，而不是只折注入那一条。
+    function collectGroups(snap) {
+      const chat = chatOf(snap);
+      if (!chat || !chat.nodes) {
+        foldDiag = 'no-chat';
+        return [];
+      }
+      const nodes = chat.nodes;
+      const get = (k) => (typeof nodes.get === 'function' ? nodes.get(k) : undefined);
+      let keys = [];
+      if (typeof nodes.values === 'function') {
+        for (const n of nodes.values()) if (n && n.key) keys.push(n.key);
+      } else if (Array.isArray(chat.order)) {
+        keys = chat.order.slice();
+      }
+      // 顺序权威是 chat.order（宿主自己排的），nodes.values() 只是兜底。
+      if (Array.isArray(chat.order) && chat.order.length) {
+        const seenKey = new Set();
+        const ordered = [];
+        for (const k of chat.order) if (!seenKey.has(k)) { seenKey.add(k); ordered.push(k); }
+        for (const k of keys) if (!seenKey.has(k)) { seenKey.add(k); ordered.push(k); }
+        keys = ordered;
+      }
+      const byTurn = new Map();
+      const loose = [];
+      let ours = 0;
+      for (const key of keys) {
+        const node = get(key);
+        if (!node) continue;
+        const src = (node.data && node.data.source) || node.source || {};
+        if (src.kind !== 'server-memory') continue;
+        ours += 1;
+        const item = { key, form: src.form || 'other', text: textOfNode(node), at: (node.data || {}).time };
+        const isTask = item.form === 'reflect' || item.form === 'reflect-task' || item.form === 'dream';
+        const t = isTask ? turnOf(node) : undefined;
+        if (typeof t === 'number') {
+          const mapKey = t + ':' + item.form;
+          const prev = byTurn.get(mapKey);
+          if (prev) {
+            if (prev.anchor.form === 'recall' && item.form !== 'recall') prev.anchor = item;
+          } else {
+            byTurn.set(mapKey, { id: key, form: item.form, turn: t, anchor: item, keys: [] });
+          }
+        }
+        // 快照、召回这些即时注入不接管：主人要求它们保持宿主的默认样子。
+        // 只有「反思 / 反思任务 / dream」这种整轮都要收起来的场景才折。
+      }
+      const groups = [];
+      for (const g of byTurn.values()) {
+        g.kind = 'turn';
+        // 和喵记忆一样：只从「记忆那一行」开始包到本轮结束，不是整轮从头包。
+        // 记忆注入之前的内容属于上一段工作，不该被这条折叠条吞掉。
+        let turnKeys = keys.filter((k) => {
+          const n = get(k);
+          return n !== undefined && turnOf(n) === g.turn;
+        });
+        if (!turnKeys.length && chat.locations && typeof chat.locations.getTurn === 'function') {
+          const fromLoc = chat.locations.getTurn(g.turn);
+          if (Array.isArray(fromLoc)) turnKeys = fromLoc.slice();
+        }
+        const startIdx = turnKeys.indexOf(g.id);
+        const ownsTurn = startIdx === 0;
+        g.keys = (startIdx === -1 ? turnKeys : turnKeys.slice(startIdx)).filter((k) => {
+          const n = get(k);
+          if (!n) return false;
+          const k2 = String(n.kind || '');
+          // 主人自己说的话永远不藏；宿主的「已完成，用时 32 秒」只在轮到我们开头时才收。
+          if (k2 === 'user' || k2 === 'steering') return false;
+          if (k2 === 'turn-tail' && !ownsTurn) return false;
+          return true;
+        });
+        if (!g.keys.length) g.keys = [g.id];
+        if (g.keys.indexOf(g.id) === -1) g.keys.unshift(g.id);
+        if (g.keys.length > 60) g.keys = [g.id];
+        const acc = { wrote: 0, updated: 0 };
+        const seen = new Set();
+        let running = false;
+        let interrupted = false;
+        for (const k of g.keys) {
+          const n = get(k);
+          if (!n) continue;
+          countWrites(n, seen, acc);
+          const st = (n.data || {}).status;
+          const isAssistant = String(n.kind || '').indexOf('assistant') === 0;
+          if (isAssistant && st === 'running') running = true;
+          if (isAssistant && st === 'interrupted') interrupted = true;
+        }
+        g.wrote = acc.wrote;
+        g.updated = acc.updated;
+        g.running = running;
+        g.interrupted = interrupted && !running;
+        g.nodes = {};
+        for (const k of g.keys) {
+          const n = get(k);
+          if (n) g.nodes[k] = { text: textOfNode(n) };
+        }
+        groups.push(g);
+      }
+      foldDiag = 'groups=' + groups.length + ' ours=' + ours + ' turns=' + byTurn.size;
+      return groups;
+    }
+
+    const FOLD_LABEL = {
+      'reflect-task': '记忆反思', reflect: '记忆反思',
+      snapshot: '记忆快照', recall: '记忆召回', dream: '记忆梦境任务',
+    };
+
+    /** 文案照喵记忆 foldLabel：▸ {title}进行中… / 已中断 / · 新增记忆 N 条 / · 已更新 N 条 / · 无需记忆 */
+    // 猫头 icon 已经占掉「箭头」那个位置，文案里就不再重复画 ▸/▾，
+    // 展开态靠 data-open 让 icon 变实、底色变深来表达（见 SM_CSS）。
+    function foldLabelOf(g, open) {
+      const title = FOLD_LABEL[g.form] || '记忆注入';
+      if (g.running) return title + '进行中…';
+      if (g.interrupted) return title + '已中断';
+      if (g.wrote > 0) return title + ' · 新增记忆 ' + g.wrote + ' 条';
+      if (g.updated > 0) return title + ' · 已更新 ' + g.updated + ' 条';
+      return title + ' · 无需记忆';
+    }
+
+    // 宿主的 data-chat-flow-key 有时是 JSON 数组（多个 key 共用一行），精确匹配会漏；
+    // 所以和喵记忆一样，留一条「按正文前缀找」的兜底。
+    function rowOfKey(root, key, text) {
+      if (key) {
+        const exact = root.querySelector('[data-chat-flow-key="' + cssEscape(key) + '"]');
+        if (exact) return exact;
+      }
+      const rows = root.querySelectorAll('[data-chat-flow-key]');
+      if (key) {
+        // 一行可能挂着多个 key（宿主把同一步的 assistant-step 与 tool-call 合并成数组），解开数组再比。
+        for (const r of rows) {
+          const raw = String(r.getAttribute('data-chat-flow-key') || '');
+          if (raw.charAt(0) !== '[') continue;
+          try {
+            const arr = JSON.parse(raw);
+            if (Array.isArray(arr) && arr.indexOf(key) !== -1) return r;
+          } catch (_) { /* 不是合法 JSON 就跳过 */ }
+        }
+      }
+      const needle = String(text || '').replace(/\s+/g, ' ').trim().slice(0, 24);
+      if (needle.length < 6) return null;
+      for (const r of rows) {
+        const own = String(r.textContent || '').replace(/\s+/g, ' ').trim();
+        if (own.indexOf(needle) !== -1) return r;
+      }
+      return null;
+    }
+
+    function chainOf(el) {
+      const parts = [];
+      let cur = el;
+      for (let i = 0; i < 7 && cur && cur !== document.body; i += 1) {
+        const turn = cur.getAttribute && cur.getAttribute('data-chat-turn');
+        const key = cur.getAttribute && cur.getAttribute('data-chat-flow-key');
+        const kind = cur.getAttribute && cur.getAttribute('data-chat-flow-kind');
+        parts.push(String(cur.tagName || '?').toLowerCase()
+          + (turn ? '#t' + turn : '')
+          + (kind ? '.' + kind : '')
+          + (key ? '[' + String(key).slice(0, 6) + ']' : ''));
+        cur = cur.parentElement;
+      }
+      return parts.join('<');
+    }
+
+    // 展开体的签名：内容没变就不重建（否则 MutationObserver 自触发、展开动画和点击都会丢）。
+    const foldBodySigs = new WeakMap();
+
+    /** 静态快照整轮：把每行原样克隆进展开区（照喵记忆 fillBody），不搬事件、不动原行。 */
+    function fillFoldBody(body, rows) {
+      body.replaceChildren();
+      for (const row of rows) {
+        const clone = row.cloneNode(true);
+        // 克隆体去掉折叠标记与流锚点属性，否则会被当成原始行二次匹配、越折越深。
+        clone.removeAttribute(SM_FOLD_ATTR);
+        clone.removeAttribute('data-chat-flow-key');
+        clone.removeAttribute('data-chat-anchor-key');
+        clone.removeAttribute('data-chat-flow-kind');
+        for (const el of Array.from(clone.querySelectorAll('[data-chat-call-id]'))) {
+          const host = el.parentElement;
+          if (host && host !== clone) host.remove();
+          else el.remove();
+        }
+        body.appendChild(clone);
+      }
+      if (!body.childElementCount) {
+        const hint = document.createElement('div');
+        hint.textContent = '该轮正文暂未加载（虚拟滚动下尚未挂载）——滚动到该轮位置后会自动填充';
+        hint.style.cssText = 'color:var(--dsw-alias-label-secondary,inherit);font-size:12px';
+        body.appendChild(hint);
+      }
+    }
+
+    function sigOfRows(rows, nodes, keyOrder) {
+      const parts = [];
+      for (let i = 0; i < rows.length; i += 1) {
+        const k = keyOrder[i];
+        const n = nodes && nodes[k];
+        parts.push(String(rows[i].textContent || '') + '\u0002' + String((n && n.text) || '').slice(0, 32));
+      }
+      return parts.join('\u0001');
+    }
+
+    function paintAnchor(anchor, g, open, onToggle, rows, keyOrder) {
+      anchor.setAttribute('data-form', g.form);
+      anchor.setAttribute('data-open', open ? 'true' : 'false');
+      let bar = anchor.querySelector(':scope > button');
+      if (!bar) {
+        bar = document.createElement('button');
+        bar.type = 'button';
+        anchor.appendChild(bar);
+      }
+      // 幂等：文案没变就不写 textContent，改属性也不写同值——避免自触发 MutationObserver。
+      const label = foldLabelOf(g, open);
+      if (bar.textContent !== label) bar.textContent = label;
+      const tip = open ? '收起这一轮' : '展开这一轮';
+      if (bar.title !== tip) bar.title = tip;
+      bar.setAttribute('aria-expanded', open ? 'true' : 'false');
+      bar.onclick = (ev) => {
+        if (ev) { ev.preventDefault(); ev.stopPropagation(); }
+        onToggle();
+      };
+      let body = anchor.querySelector(':scope > [' + SM_BODY_ATTR + ']');
+      if (!body) {
+        body = document.createElement('div');
+        body.setAttribute(SM_BODY_ATTR, 'true');
+        anchor.appendChild(body);
+      }
+      body.style.display = open ? 'block' : 'none';
+      if (!open) {
+        if (foldBodySigs.has(body)) {
+          foldBodySigs.delete(body);
+          body.replaceChildren();
+        }
+      } else {
+        // 锚点那行本身是宿主画的「收到执行请求」，折叠条已经代表它了；
+        // 克隆进展开区只会重复一遍，剔掉。
+        let bodyRows = rows;
+        let bodyKeys = keyOrder;
+        if (keyOrder.length > 1 && keyOrder[0] === g.id) {
+          bodyRows = rows.slice(1);
+          bodyKeys = keyOrder.slice(1);
+        }
+        const sig = sigOfRows(bodyRows, g.nodes, bodyKeys);
+        if (foldBodySigs.get(body) !== sig) {
+          fillFoldBody(body, bodyRows);
+          foldBodySigs.set(body, sig);
+        }
+      }
+    }
+
+    let foldDiagTail = '';
+
+    function MemoryFoldDock(props) {
+      const useChat = props && props.useChat;
+      const snap = typeof useChat === 'function' ? useChat((s) => s) : undefined;
+      const groups = useMemo(() => collectGroups(snap), [snap]);
+      const sentinel = useRef(null);
+      const latest = useRef(groups);
+      latest.current = groups;
+      const openRef = useRef([]);
+      const diagRef = useRef('');
+      const [, bump] = useState(0);
+      const applyRef = useRef(null);
+
+      const toggle = (id) => {
+        const cur = openRef.current || [];
+        openRef.current = cur.indexOf(id) === -1 ? cur.concat([id]) : cur.filter((x) => x !== id);
+        bump((n) => n + 1);
+        if (applyRef.current) applyRef.current();
+      };
+
+      const applyInner = () => {
+        const root = foldRoot(sentinel.current);
+        if (!root) {
+          beat('fold:no-root');
+          return;
+        }
+        ensureFoldCss();
+        const list = latest.current || [];
+        const live = new Set(list.map((g) => g.id));
+        for (const a of Array.from(root.querySelectorAll('[' + SM_ANCHOR_ATTR + ']'))) {
+          if (!live.has(a.getAttribute(SM_ANCHOR_ATTR) || '')) a.remove();
+        }
+        for (const row of Array.from(root.querySelectorAll('[' + SM_FOLD_ATTR + ']'))) row.removeAttribute(SM_FOLD_ATTR);
+        const open = openRef.current || [];
+        let hit = 0;
+        // 按快照里算出的 keys 逐行折叠（照喵记忆的 applyFoldState），
+        // 不用 DOM 顺序猜段：段的边界已经由 turn + 起始行决定了。
+        for (const g of list) {
+          const rows = [];
+          for (const key of g.keys) {
+            const n = g.nodes && g.nodes[key];
+            const r = rowOfKey(root, key, n && n.text);
+            if (r) rows.push(r);
+          }
+          const seed = rowOfKey(root, g.id, g.anchor && g.anchor.text);
+          if (seed && rows.indexOf(seed) === -1) rows.unshift(seed);
+          if (!rows.length) {
+            // 这一轮的行还没挂载（虚拟滚动），此时别留一条空按钮在那儿。
+            const stale = root.querySelector('[' + SM_ANCHOR_ATTR + '="' + cssEscape(g.id) + '"]');
+            if (stale) stale.remove();
+            continue;
+          }
+          const isOpen = open.indexOf(g.id) !== -1;
+          // 照喵记忆：原行始终藏起来，展开靠克隆体——不是「展开就把原行放出来」。
+          // 否则展开时宿主那些 turn 内工具卡片会把整页撑开，跟折叠条抢戏。
+          for (const r of rows) r.setAttribute(SM_FOLD_ATTR, 'true');
+          const first = rows[0];
+          let anchor = root.querySelector('[' + SM_ANCHOR_ATTR + '="' + cssEscape(g.id) + '"]');
+          if (!anchor) {
+            anchor = document.createElement('div');
+            anchor.setAttribute(SM_ANCHOR_ATTR, g.id);
+            if (first.parentElement) first.parentElement.insertBefore(anchor, first);
+          } else if (first.parentElement
+            && (anchor.parentElement !== first.parentElement || anchor.nextElementSibling !== first)) {
+            first.parentElement.insertBefore(anchor, first);
+          }
+          paintAnchor(anchor, g, isOpen, () => toggle(g.id), rows, g.keys);
+          if (!foldDiagTail && g.form !== 'recall') foldDiagTail = ' chain=' + chainOf(first);
+          hit += 1;
+        }
+        const stamp = Date.now();
+        if (stamp - lastBeat > 4000) {
+          lastBeat = stamp;
+          lastHit = hit;
+          beat('fold:apply hit=' + hit + '/' + list.length + ' ' + foldDiag + foldDiagTail);
+        }
+      };
+      let lastBeat = 0;
+      let lastHit = 0;
+      const apply = () => {
+        try { applyInner() } catch (err) {
+          console.warn('[server-memory] fold failed', err);
+          try { document.documentElement.setAttribute('data-sm-diag', 'ERR ' + String(err && err.message || err).slice(0, 160)); } catch (_) { /* ignore */ }
+        }
+        try { document.documentElement.setAttribute('data-sm-diag', 'diag=' + foldDiag + ' hit=' + lastHit + ' tail=' + String(foldDiagTail || '').slice(0, 120)); } catch (_) { /* ignore */ }
+      };
+      applyRef.current = apply;
+
+      useEffect(() => {
+        ensureFoldCss();
+        beat('fold:mount ' + foldDiag);
+        let timer = 0;
+        const observer = new MutationObserver(() => {
+          window.clearTimeout(timer);
+          timer = window.setTimeout(() => { if (applyRef.current) applyRef.current(); }, 80);
+        });
+        const watch = foldRoot(sentinel.current);
+        observer.observe(watch || document.body, { childList: true, subtree: true });
+        if (applyRef.current) applyRef.current();
+        const late = window.setTimeout(() => { if (applyRef.current) applyRef.current(); }, 1200);
+        return () => {
+          window.clearTimeout(timer);
+          window.clearTimeout(late);
+          observer.disconnect();
+          for (const a of Array.from(document.querySelectorAll('[' + SM_ANCHOR_ATTR + ']'))) a.remove();
+          for (const row of Array.from(document.querySelectorAll('[' + SM_FOLD_ATTR + ']'))) row.removeAttribute(SM_FOLD_ATTR);
+        };
+      }, []);
+
+      useEffect(() => { if (applyRef.current) applyRef.current(); }, [groups]);
+
+      return h('span', { ref: sentinel, 'data-server-memory-dock': '', style: { display: 'none' } });
+    }
+
+    const SELF = 'dsh-server-memory';
+
+    function beat(where, err) {
+      try {
+        if (typeof fetch !== 'function') return;
+        const q = '?w=' + encodeURIComponent(String(where || '').slice(0, 180)) + (err ? '&e=' + encodeURIComponent(String(err).slice(0, 300)) : '');
+        fetch('/plugins/server-memory/beat' + q, { cache: 'no-store' }).catch(function () {});
+      } catch (_) { /* ignore */ }
+    }
+
+    function noteBoot(where, err) {
+      try {
+        window.__smBoot = where;
+        if (err) {
+          window.__smBootErr = String((err && err.stack) || err);
+          if (typeof console !== 'undefined' && console.error) console.error('[server-memory] ' + where, err);
+        }
+      } catch { /* ignore */ }
+      beat(where, err);
+    }
+
+    return {
+      inject: ['slots'],
+      apply(ctx) {
+        noteBoot('apply-start');
+        const boot = (owner, spec, Comp) => {
+          try {
+            ctx.slots.inject(owner, () => ctx.slots.register(spec, Comp));
+          } catch (err) {
+            noteBoot('register:' + spec.id, err);
+          }
+        };
+        boot('settings.section', {
+          name: 'settings.section',
+          id: 'server-memory',
+          order: 60,
+          label: '记忆库',
+        }, MemoryPanel);
+        boot('conversation.composer.dock', {
+          name: 'conversation.composer.dock',
+          id: 'server-memory-chip',
+          order: 40,
+          label: '记忆状态',
+        }, MemoryChip);
+        boot('conversation.composer.dock', {
+          name: 'conversation.composer.dock',
+          id: 'server-memory-fold',
+          order: 41,
+          label: '记忆注入折叠条',
+        }, MemoryFoldDock);
+        noteBoot('apply-done');
+      },
+    };
+  },
+});

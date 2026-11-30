@@ -1,0 +1,35 @@
+{
+  "name": "dsh-server-memory",
+  "version": "2.0.0",
+  "description": "One plugin for both halves of memory: the resident AGENTS.md §2/§3 blocks and the meow-schema archive (.dsh-meow/memory.db). Includes a read-only settings panel.",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "client.js",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-connection",
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-settings"
+      ]
+    }
+  },
+  "keywords": ["dsh", "plugin", "memory", "server-ops", "panel"],
+  "license": "MIT"
+}
