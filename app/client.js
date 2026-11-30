@@ -997,6 +997,7 @@ window.__ModuleLoader__.load({
           return;
         }
         ensureFoldCss();
+        const scrollBefore = root.scrollHeight;
         const list = latest.current || [];
         const live = new Set(list.map((g) => g.id));
         for (const a of Array.from(root.querySelectorAll('[' + SM_ANCHOR_ATTR + ']'))) {
@@ -1015,10 +1016,14 @@ window.__ModuleLoader__.load({
         // 「一会出现在反思条内，一会出现在条外」就是它。所以这一轮还在跑的时候
         // 只允许往组里加行，等跑完（不再 running）才允许重算/收缩。
         const owned = ownedRef.current;
+        for (const id of Array.from(owned.keys())) if (!live.has(id)) owned.delete(id);
         for (const g of list) {
           const prevOwned = owned.get(g.id);
           const keySet = new Set(g.keys);
-          if (prevOwned && g.running) for (const k of prevOwned) keySet.add(k);
+          // 只增不减，且不再看 running：喵记忆的 key 来自 chat.nodes 的 location.turn，
+          // 一轮内稳定，所以它敢每轮重算；我们的 collectGroups 依赖宿主还没写全的
+          // location，同一个 key 会一会进一会出。粘住就不会来回切。
+          if (prevOwned) for (const k of prevOwned) keySet.add(k);
           owned.set(g.id, keySet);
           const rows = [];
           for (const key of keySet) {
@@ -1051,17 +1056,34 @@ window.__ModuleLoader__.load({
             anchor = document.createElement('div');
             anchor.setAttribute(SM_ANCHOR_ATTR, g.id);
             if (first.parentElement) first.parentElement.insertBefore(anchor, first);
-          } else if (first.parentElement
-            && (anchor.parentElement !== first.parentElement || anchor.nextElementSibling !== first)) {
-            first.parentElement.insertBefore(anchor, first);
           }
+          // 照喵记忆 ensureAnchor：锚点只在创建那一次落位，之后**永不搬动**。
+          // 以前这里每轮都校正位置，组内首行一换（流式时 assistant-step 不断被
+          // 新行替代）就把横条搬上搬下——主人 2026-12-01 说的「漂移」就是它。
           paintAnchor(anchor, g, isOpen, () => toggle(g.id), rows, g.keys);
           if (!foldDiagTail && g.form !== 'recall') foldDiagTail = ' chain=' + chainOf(first);
           hit += 1;
         }
+        // 照喵记忆 applyFoldState：清理按 **key 集合** 判定，不看元素引用。
+        // 宿主 React 重渲染会换掉节点实例，按元素判会认不出「这行其实还在组里」，
+        // 于是先放开再重新藏——一放一藏就是一次高度跳。
+        const allKeys = new Set();
+        for (const ks of owned.values()) for (const k of ks) allKeys.add(k);
         for (const row of Array.from(root.querySelectorAll('[' + SM_FOLD_ATTR + ']'))) {
-          if (!wantRows.has(row)) row.removeAttribute(SM_FOLD_ATTR);
+          const raw = row.getAttribute('data-chat-flow-key') || '';
+          let keys = [raw];
+          if (raw.charAt(0) === '[') {
+            try { const arr = JSON.parse(raw); if (Array.isArray(arr)) keys = arr.map(String); } catch (_) { /* ignore */ }
+          }
+          if (!keys.some((k) => allKeys.has(k))) row.removeAttribute(SM_FOLD_ATTR);
         }
+        void wantRows;
+        // 照喵记忆：隐藏行让容器变矮时滚动区不重算 scrollHeight，用户贴底的话
+        // 视口会留在原地、下方留一片空白，看着就是「漂移」。折叠前后各读一次，
+        // 变矮且原本贴底（160px 内）就钉回真正底部；不在底部就不动视口。
+        const beforeH = scrollBefore;
+        const nearBottom = beforeH - root.clientHeight - root.scrollTop <= 160;
+        if (root.scrollHeight < beforeH && nearBottom) root.scrollTop = root.scrollHeight;
         const stamp = Date.now();
         if (stamp - lastBeat > 4000) {
           lastBeat = stamp;

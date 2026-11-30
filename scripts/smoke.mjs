@@ -308,5 +308,201 @@ test('配置默认值：分数门槛 5 + 核心词闸 2 / 要点模式 on / 反�
   contains(INDEX_SRC, 'quietMinutes ?? 30', '冷却 30 分钟');
 });
 
+
+// ------------------------------------------------------------ 召回核心词
+// 2026-12-01：主人报「好多轮次都没有消息被召回，插件是不是失效了」。
+// 根因是 core 选取按 IDF 降序，长问句被罕见 bigram 占满，coreHits 恒 0。
+// 以下四条把这条链锁死，别再退回去。
+group('召回核心词');
+const coreRows = hasReal ? store.allActive() : [];
+
+/** 模拟真实注入决策：core 闸 → 分数门槛 → 相对门槛。 */
+function injectedOf(q, rows = coreRows) {
+  const hits = idx.rank(rows, q, { topK: 8, injectMinScore: 0 });
+  const core = hits.filter((h) => (h.coreHits ?? 0) >= 2);
+  const best = core.length ? core[0].score : 0;
+  const cut = Math.max(5, best * 0.75);
+  return core.filter((h) => h.score >= cut);
+}
+
+test('长问句仍能命中主题词（coreHits ≥ 2）', () => {
+  const q = '反思是定时的吗？而不是根据本轮是否需要反思而进行的？';
+  const hits = idx.rank(coreRows, q, { topK: 8, injectMinScore: 0 });
+  assert(hits.length > 0, '长问句一条候选都没有');
+  assert((hits[0].coreHits ?? 0) >= 2, `长问句 coreHits 只有 ${hits[0].coreHits}，core 选取退化了`);
+});
+
+test('长问句能真的注入（不是被门槛全挡）', () => {
+  const got = injectedOf('就是说反思过后，三十分钟后才会再次判断是否需要反思？');
+  assert(got.length > 0, '长问句注入 0 条，召回等于失效');
+});
+
+test('问句变长不会让同一主题掉出门槛', () => {
+  const short = injectedOf('折叠条抖动');
+  const long = injectedOf('我发现折叠条在反思的时候一会出现在里面一会出现在外面，还一直抖动');
+  assert(short.length > 0, '短问句都没召回，库或打分有问题');
+  assert(long.length > 0, '同一个主题，长问句反而召回不到');
+});
+
+test('跨词碎片 bigram（气怎 / 么样）不算命中', () => {
+  const got = injectedOf('今天天气怎么样');
+  eq(got.length, 0, '寒暄问句不该注入，说明虚字 bigram 又漏进来了');
+});
+
+test('常见寒暄都不注入', () => {
+  for (const q of ['这个字怎么读', '晚上吃什么', '好听的歌推荐', '英超比分', '嗯', '你看看']) {
+    eq(injectedOf(q).length, 0, `「${q}」不该注入`);
+  }
+});
+
+// ------------------------------------------------- 注入去重（surface 判定）
+// 2026-11-30 的坑：pre-step 的 payload.messages 只是本步新输入，看不到历史，
+// 所以「上下文里还有没有那条快照/回放」必须看 session.surface.nodes。
+group('注入去重');
+function fakeSession(events, visibleSeqs) {
+  const live = new Set(visibleSeqs);
+  const view = { nodes: [...live] };
+  return {
+    ownEvents: () => events,
+    inheritedEventCount: 0,
+    surface: { get nodes() { return [...live]; } },
+    nodes: view.nodes,
+  };
+}
+
+test('hasLiveForm：replay 还在可见面上 → true', () => {
+  const ev = [
+    { seq: 10, type: 'user/message', data: { source: { kind: 'server-memory', form: 'replay' }, message: { content: [{ type: 'text', text: '▸ 记忆回放（本会话写过、已被压缩挤掉的）\n- x' }] } } },
+  ];
+  assert(inj.hasLiveForm(fakeSession(ev, [10]), 'replay', '▸ 记忆回放（'), '可见面上的回放没被认出来');
+});
+
+test('hasLiveForm：被压缩挤掉（seq 不在 surface）→ false', () => {
+  const ev = [
+    { seq: 10, type: 'user/message', data: { source: { kind: 'server-memory', form: 'replay' }, message: { content: [{ type: 'text', text: '▸ 记忆回放（本会话写过、已被压缩挤掉的）' }] } } },
+  ];
+  eq(inj.hasLiveForm(fakeSession(ev, []), 'replay', '▸ 记忆回放（'), false, '已经不在可见面上了，应该允许重新注入');
+});
+
+test('hasLiveSnapshot：认正文首行标记，不依赖 source 还在', () => {
+  // user/message 的 data 就是消息本体（role/content/source），不是 assistant 那种包一层 message。
+  const text = `${inj.SNAPSHOT_HEAD}）\n- 在册 1 条`;
+  const ev = [{ seq: 3, type: 'user/message', data: { role: 'user', content: [{ type: 'text', text }] } }];
+  assert(inj.hasLiveSnapshot(fakeSession(ev, [3])), '正文带标记的快照没被认出来');
+  eq(inj.hasLiveSnapshot(fakeSession(ev, [])), false, '不在可见面上就不算活着');
+});
+
+test('快照/回放/召回的文本首行标记互不串台', () => {
+  const snap = inj.buildSnapshot({
+    dbPath: '/tmp/x.db',
+    counts: { fact: { active: 2, all: 2 } },
+    projects: ['p'],
+    recent: [],
+    residentStats: null,
+    levels: ['fact'],
+  });
+  contains(String(Array.isArray(snap) ? snap.join('\n') : JSON.stringify(snap)), '记忆快照', '快照文本丢了标记');
+  const replay = inj.buildReplayText([{ level: 'fact', id: 'abcdef123456', project: 'x', content: '正文' }]);
+  contains(replay, '▸ 记忆回放（', '回放首行标记');
+  const recall = inj.buildRecallText([{ row: { level: 'fact', id: 'abcdef123456', project: 'x', content: '正文内容在这里' }, score: 9, coreHits: 2 }], { brief: true });
+  contains(recall, '▸ 记忆召回', '召回首行标记');
+});
+
+// ------------------------------------------------------------- 反思任务书
+group('反思任务书');
+const reflect = await import(join(ROOT, 'app', 'lib', 'reflect.js'));
+
+test('full 版比 check 版长，且都带触发说明', () => {
+  const full = reflect.buildReflectTaskText({ total: 10, levels: {}, projects: [], why: '测试', mode: 'full', trigger: '阈值触发：测试' });
+  const check = reflect.buildReflectTaskText({ total: 10, levels: {}, projects: [], why: '测试', mode: 'check', trigger: '阈值触发：测试' });
+  assert(check.length < full.length, '查漏版应该更短');
+  contains(full, '阈值触发：测试', 'full 版要带触发原因');
+  contains(check, '查漏', 'check 版标题要标明查漏');
+});
+
+test('查漏版明令禁止翻库', () => {
+  const check = reflect.buildReflectTaskText({ total: 10, levels: {}, projects: [], mode: 'check' });
+  contains(check, '不要调 mem_recall', '查漏版必须写明不许翻库，否则又变慢');
+});
+
+test('parseVerdict 认 YES/NO，不认含糊话', () => {
+  eq(reflect.parseVerdict('YES|该记折叠条宽度').need, true);
+  eq(reflect.parseVerdict('NO').need, false);
+  eq(reflect.parseVerdict('我觉得可以记一下').need, false, '含糊话不能当 YES');
+});
+
+// --------------------------------------------------------------- 静默守卫
+// thinking-guard 是另一个插件，但「我静默太久不说话」这条链必须有人守着。
+group('静默守卫');
+let tg = null;
+try {
+  tg = await import('/home/zgy/.dsh/whale-work/dsh-thinking-guard/index.js');
+} catch (_) { /* 没装就跳过 */ }
+const A = (text) => ({ type: 'assistant/message', data: { message: { content: [{ type: 'text', text }] } } });
+const TT = () => ({ type: 'assistant/message', data: { message: { content: [{ type: 'tool-call', name: 'bash' }] } } });
+const RR = () => ({ type: 'tool/result', data: {} });
+const UU = () => ({ type: 'user/message', data: {} });
+
+if (tg) {
+  test('说过话之后连跑两步工具 = 2 步', () => {
+    eq(tg.silentStepsOf([A('主人我去改代码'), TT(), RR(), TT(), RR()]), 2);
+  });
+  test('纯工具没有正文时累加', () => {
+    eq(tg.silentStepsOf([TT(), RR(), TT(), RR(), TT(), RR()]), 3);
+  });
+  test('主人插话打断计数', () => {
+    eq(tg.silentStepsOf([TT(), RR(), TT(), RR(), UU(), TT(), RR()]), 1);
+  });
+  test('正文太短（「好」）不算说话', () => {
+    eq(tg.silentStepsOf([TT(), RR(), A('好'), TT(), RR()]), 2);
+  });
+  test('提醒走宿主默认灰条（form=notice）', () => {
+    const msg = tg.silentMessage(7, () => 'id1');
+    eq(msg.source.form, 'notice', 'form 不是 notice 会渲染成完整气泡，主人要的是灰条');
+    contains(JSON.stringify(msg), '静默 7 步', '提醒正文要带步数');
+  });
+  test('默认阈值 5 步、每轮最多 10 次', () => {
+    const src = readFileSync('/home/zgy/.dsh/whale-work/dsh-thinking-guard/index.js', 'utf8');
+    contains(src, 'silentSteps: 5', '阈值应为 5 步');
+    contains(src, 'maxSilentReminders: 10', '每轮配额应为 10');
+  });
+}
+
+// -------------------------------------------------------------- 折叠条源码
+// 前端逻辑跑不进 node，这里只锁「不许退回旧写法」这类结构断言。
+group('折叠条约束');
+const CLIENT_SRC = readFileSync(join(ROOT, 'app', 'client.js'), 'utf8');
+
+test('组内 key 只增不减（否则行会在条内外来回切，页面上下跳）', () => {
+  contains(CLIENT_SRC, 'ownedRef', '缺少组内 key 粘性集合，抖动会复发');
+  contains(CLIENT_SRC, 'if (prevOwned) for (const k of prevOwned)', '粘性要常驻，不能只在 running 时生效');
+});
+
+test('锚点只在创建时落位，之后不搬（搬动 = 横条上下漂移）', () => {
+  notContains(CLIENT_SRC, 'anchor.nextElementSibling !== first', '锚点又每轮校正位置了');
+});
+
+test('清理按 key 集合判定，不看元素引用（React 换节点后仍认得出来）', () => {
+  contains(CLIENT_SRC, 'const allKeys = new Set()', '缺少 key 并集判定');
+  contains(CLIENT_SRC, 'if (!keys.some((k) => allKeys.has(k)))', '清理还在按元素引用判');
+});
+
+test('隐藏行导致变矮时把视口钉回底部（防滚动漂移）', () => {
+  contains(CLIENT_SRC, 'const scrollBefore = root.scrollHeight', '缺少折叠前高度采样');
+  contains(CLIENT_SRC, 'nearBottom', '缺少贴底判定');
+});
+
+test('apply 结束后丢掉自己造成的 mutation 记录', () => {
+  contains(CLIENT_SRC, 'takeRecords', '缺少 takeRecords，MutationObserver 会自触发成 80ms 死循环');
+});
+
+test('展开体只垫 min-height，不写死 height', () => {
+  notContains(CLIENT_SRC, "body.style.height =", '写死 height 会让展开体先塌再撑，视觉抖动');
+});
+
+test('记忆状态栏胶囊已经去掉', () => {
+  notContains(CLIENT_SRC, 'server-memory-chip', '状态栏胶囊主人要求删除，不许回来');
+});
+
 await done('server-memory 冒烟测试');
 tmp.cleanup();

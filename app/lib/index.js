@@ -396,9 +396,11 @@ export function queryTokens(text) {
     if (run.length === 2) { if (!STOP_CJK.has(run)) out.add(run); continue; }
     for (let i = 0; i + 2 <= run.length; i += 1) {
       const bg = run.slice(i, i + 2);
-      // 两个字符都是虚字的 bigram（「的了」「是我」）同样是噪声，一起丢
-      const allVirtual = STOP_SINGLE_CJK.has(bg[0]) && STOP_SINGLE_CJK.has(bg[1]);
-      if (!STOP_CJK.has(bg) && !allVirtual) out.add(bg);
+      // 只要 bigram 里有任何一个是虚字就丢掉（原来要求两个都是）：
+      // 「气怎」「么样」这种跨词碎片含一个虚字就纯属巧合，留着会把
+      // 「今天天气怎么样」顶上 12 分并注入两条无关记忆（2026-12-01 实测）。
+      const anyVirtual = STOP_SINGLE_CJK.has(bg[0]) || STOP_SINGLE_CJK.has(bg[1]);
+      if (!STOP_CJK.has(bg) && !anyVirtual) out.add(bg);
     }
   }
   for (const t of mixedTokens(s)) out.add(t);
