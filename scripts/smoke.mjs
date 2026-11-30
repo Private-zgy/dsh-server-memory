@@ -456,6 +456,12 @@ if (tg) {
   test('正文太短（「好」）不算说话', () => {
     eq(tg.silentStepsOf([TT(), RR(), A('好'), TT(), RR()]), 2);
   });
+  test('提醒措辞是硬性要求，且会点出被忽略的次数', () => {
+    const t = tg.silentText(9, 3);
+    contains(t, '硬性要求', '提醒必须写成硬性要求，否则模型会当建议忽略');
+    contains(t, '忽略', '连续被忽略时要点出来');
+    notContains(t, '先停一下', '旧措辞太软，已废弃');
+  });
   test('提醒走宿主默认灰条（form=notice）', () => {
     const msg = tg.silentMessage(7, () => 'id1');
     eq(msg.source.form, 'notice', 'form 不是 notice 会渲染成完整气泡，主人要的是灰条');
@@ -490,6 +496,7 @@ test('清理按 key 集合判定，不看元素引用（React 换节点后仍认
 test('隐藏行导致变矮时把视口钉回底部（防滚动漂移）', () => {
   contains(CLIENT_SRC, 'const scrollBefore = root.scrollHeight', '缺少折叠前高度采样');
   contains(CLIENT_SRC, 'nearBottom', '缺少贴底判定');
+  contains(CLIENT_SRC, 'if (foldedChanged && root.scrollHeight < beforeH', '补偿必须只在真的折了行时做，否则每 80ms 顶一次视口');
 });
 
 test('apply 结束后丢掉自己造成的 mutation 记录', () => {

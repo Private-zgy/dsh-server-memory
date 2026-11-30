@@ -1006,6 +1006,10 @@ window.__ModuleLoader__.load({
         // 不再「先全摘再全挂」：那样每 80ms 让所有原行在 display:none 之间来回切一次，
         // 展开态下看着就是一整片闪。改成记 want，最后只摘掉不再需要的。
         const wantRows = new Set();
+        // 只有「这一次真的藏了行 / 放出了行」才允许做滚动补偿。
+        // 否则流式期间每 80ms 的 apply 都会把 scrollTop 重设一遍，
+        // 视口被反复顶走——主人 2026-12-01 报的「漂移」就是这个。
+        let foldedChanged = false;
         const open = openRef.current || [];
         let hit = 0;
         // 按快照里算出的 keys 逐行折叠（照喵记忆的 applyFoldState），
@@ -1048,7 +1052,7 @@ window.__ModuleLoader__.load({
           // 否则展开时宿主那些 turn 内工具卡片会把整页撑开，跟折叠条抢戏。
           for (const r of rows) {
             wantRows.add(r);
-            if (r.getAttribute(SM_FOLD_ATTR) !== 'true') r.setAttribute(SM_FOLD_ATTR, 'true');
+            if (r.getAttribute(SM_FOLD_ATTR) !== 'true') { r.setAttribute(SM_FOLD_ATTR, 'true'); foldedChanged = true; }
           }
           const first = rows[0];
           let anchor = root.querySelector('[' + SM_ANCHOR_ATTR + '="' + cssEscape(g.id) + '"]');
@@ -1075,7 +1079,7 @@ window.__ModuleLoader__.load({
           if (raw.charAt(0) === '[') {
             try { const arr = JSON.parse(raw); if (Array.isArray(arr)) keys = arr.map(String); } catch (_) { /* ignore */ }
           }
-          if (!keys.some((k) => allKeys.has(k))) row.removeAttribute(SM_FOLD_ATTR);
+          if (!keys.some((k) => allKeys.has(k))) { row.removeAttribute(SM_FOLD_ATTR); foldedChanged = true; }
         }
         void wantRows;
         // 照喵记忆：隐藏行让容器变矮时滚动区不重算 scrollHeight，用户贴底的话
@@ -1083,7 +1087,7 @@ window.__ModuleLoader__.load({
         // 变矮且原本贴底（160px 内）就钉回真正底部；不在底部就不动视口。
         const beforeH = scrollBefore;
         const nearBottom = beforeH - root.clientHeight - root.scrollTop <= 160;
-        if (root.scrollHeight < beforeH && nearBottom) root.scrollTop = root.scrollHeight;
+        if (foldedChanged && root.scrollHeight < beforeH && nearBottom) root.scrollTop = root.scrollHeight;
         const stamp = Date.now();
         if (stamp - lastBeat > 4000) {
           lastBeat = stamp;
