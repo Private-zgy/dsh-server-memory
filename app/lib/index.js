@@ -1345,15 +1345,24 @@ export function apply(ctx, rawConfig = {}) {
             }
             ranked.sort((a, b) => b.score - a.score);
           }
-          const coreGate = Number(cfg.recall.minCoreHits ?? 0);
+          // 核心词闸要随问句长度自适应：短问句（「还是会闪烁」）有效词总共就一两个，
+          // 硬要命中 2 个等于把短问句全判死 —— 主人 00:48 那句一条都没召回就是这个。
+          // 长问句仍要求 2 个，挡住「蹭一个泛词就进来」的噪声。
+          const qn = [...queryTokens(q)].length;
+          const shortQ = qn <= 4;
+          const coreGate = shortQ ? Math.min(1, Number(cfg.recall.minCoreHits ?? 0)) : Number(cfg.recall.minCoreHits ?? 0);
+          // 短问句把核心词闸放宽到 1，可信度就跟着降：分数门槛相应提到 1.6 倍（5 → 8）。
+          // 实测「明天下会下雨吗」这类噪声 7.79 分，正例「还是会闪烁」17.3 分，
+          // 8 分正好把它们分开；不抬这一档，放宽后的短句闸会把天气类问句全放进来。
+          const minScore = shortQ ? cfg.recall.injectMinScore * 1.6 : cfg.recall.injectMinScore;
           let hits = ranked
             .filter((h) => (coreGate <= 0 || (h.coreHits ?? 0) >= coreGate))
-            .filter((h) => h.score >= cfg.recall.injectMinScore)
+            .filter((h) => h.score >= minScore)
             .slice(0, cfg.recall.injectTopK);
           // 去重：我们的注入文本里带 `id8` 尾巴，按 id 判重比按正文前 24 字可靠得多
           // （摘要/压缩会改写正文开头，但 id8 不会变）。
           const best = hits.length ? hits[0].score : 0;
-          const cutoff = Math.max(cfg.recall.injectMinScore, best * cfg.recall.injectRelCutoff);
+          const cutoff = Math.max(minScore, best * cfg.recall.injectRelCutoff);
           hits = hits.filter((h) => h.score >= cutoff);
           const seen = recentText(out.messages, 24);
           const fresh = hits.filter((h) => {

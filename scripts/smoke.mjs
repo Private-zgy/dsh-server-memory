@@ -319,9 +319,13 @@ const coreRows = hasReal ? store.allActive() : [];
 /** 模拟真实注入决策：core 闸 → 分数门槛 → 相对门槛。 */
 function injectedOf(q, rows = coreRows) {
   const hits = idx.rank(rows, q, { topK: 8, injectMinScore: 0 });
-  const core = hits.filter((h) => (h.coreHits ?? 0) >= 2);
+  // 闸口按问句长度自适应，与 lib/index.js 一致：短问句只要 1 个核心词。
+  const shortQ = [...idx.queryTokens(q)].length <= 4;
+  const gate = shortQ ? 1 : 2;
+  const minScore = shortQ ? 8 : 5;
+  const core = hits.filter((h) => (h.coreHits ?? 0) >= gate);
   const best = core.length ? core[0].score : 0;
-  const cut = Math.max(5, best * 0.75);
+  const cut = Math.max(minScore, best * 0.75);
   return core.filter((h) => h.score >= cut);
 }
 
@@ -335,6 +339,18 @@ test('长问句仍能命中主题词（coreHits ≥ 2）', () => {
 test('长问句能真的注入（不是被门槛全挡）', () => {
   const got = injectedOf('就是说反思过后，三十分钟后才会再次判断是否需要反思？');
   assert(got.length > 0, '长问句注入 0 条，召回等于失效');
+});
+
+test('短问句也能召回（核心词闸随长度放宽到 1）', () => {
+  const got = injectedOf('还是会闪烁');
+  assert(got.length > 0, '短问句注入 0 条 —— 核心词闸又变回硬性 2 了');
+});
+
+test('短问句放宽闸口后，寒暄仍然进不来', () => {
+  for (const q of ['晚上吃什么', '这个字怎么读', '明天下会下雨吗']) {
+    const got = injectedOf(q);
+    eq(got.length, 0, `寒暄「${q}」被注入了 ${got.length} 条`);
+  }
 });
 
 test('问句变长不会让同一主题掉出门槛', () => {
