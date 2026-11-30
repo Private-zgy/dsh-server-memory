@@ -9,7 +9,7 @@ import { splitAuto, joinAuto, dropDuplicates, dropInternalDuplicates, renderItem
 import { findSection } from './agents.js';
 import {
   buildSnapshot, buildRecallText, buildReplayText, hasLiveSnapshot, hasSnapshot, latestUserText, recallMessage, replayMessage,
-  recentText, snapDiag, snapshotMessage, spliceSnapshot,
+  recentText, snapDiag, snapshotMessage, spliceSnapshot, textOf,
 } from './inject.js';
 import { runDream, logDream } from './dream.js';
 import { assertClean, redactText, guardSummary, scanText } from './guard.js';
@@ -1241,6 +1241,14 @@ export function apply(ctx, rawConfig = {}) {
         : reflectMessage(text, createUserMessage);
       if (!msg) return decision;
       writeState(path, { ...state, force: false, lastReflectAt: Date.now(), lastReflectSession: agent.id ?? agent.session?.header?.id ?? null });
+      // 注意：appendMsg 只把消息塞进「这一步」的输入，不落盘，客户端根本看不到，
+      // 折叠条也就永远不出现。手动触发（force）走 followup，跟 turn-stopping 那条路一样
+      // 开一个新轮次，消息才会变成会话里的一行。
+      if (forced && agent && typeof agent.followup === 'function') {
+        agent.followup(reflectTaskMessage(text, createUserMessage));
+        if (cfg.log) console.log('[server-memory] 手动触发反思：已排反思 turn');
+        return decision;
+      }
       if (cfg.log) console.log(`[server-memory] 注入记忆反思提示（距上次 ${Math.round((gap || 0) / 3600e3)}h）`);
       return appendMsg(msg);
     } catch (err) {
