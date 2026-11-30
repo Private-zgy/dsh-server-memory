@@ -629,6 +629,8 @@ window.__ModuleLoader__.load({
     }
 
     // 照喵记忆的分组方式：一个「记忆 turn」的所有行折成一条，而不是只折注入那一条。
+    // key → 轮次号。只增不改，跨 apply 复用；见下面 isTask 段的注释。
+    const turnCache = new Map();
     function collectGroups(snap) {
       const chat = chatOf(snap);
       if (!chat || !chat.nodes) {
@@ -662,7 +664,14 @@ window.__ModuleLoader__.load({
         ours += 1;
         const item = { key, form: src.form || 'other', text: textOfNode(node), at: (node.data || {}).time };
         const isTask = item.form === 'reflect' || item.form === 'reflect-task' || item.form === 'dream';
-        const t = isTask ? turnOf(node) : undefined;
+        // 轮次号一旦算出来就记住：流式期间 node.location 还没写全，turnOf 会
+        // 一会返回数字、一会返回 undefined。返回 undefined 的那一下组不成立 →
+        // 锚点被当 stale 删掉 → 下一步又建回来，就是主人 00:33 报的
+        // 「嵌套折叠条反复出现消失」。缓存之后组不会再闪。
+        const remembered = turnCache.get(key);
+        let t = isTask ? turnOf(node) : undefined;
+        if (typeof t !== 'number' && typeof remembered === 'number') t = remembered;
+        if (typeof t === 'number' && remembered !== t) turnCache.set(key, t);
         if (typeof t === 'number') {
           const mapKey = t + ':' + item.form;
           const prev = byTurn.get(mapKey);
@@ -682,7 +691,10 @@ window.__ModuleLoader__.load({
         // 记忆注入之前的内容属于上一段工作，不该被这条折叠条吞掉。
         let turnKeys = keys.filter((k) => {
           const n = get(k);
-          return n !== undefined && turnOf(n) === g.turn;
+          if (n === undefined) return false;
+          const tk = turnCache.has(k) ? turnCache.get(k) : turnOf(n);
+          if (typeof tk === 'number' && !turnCache.has(k)) turnCache.set(k, tk);
+          return tk === g.turn;
         });
         if (!turnKeys.length && chat.locations && typeof chat.locations.getTurn === 'function') {
           const fromLoc = chat.locations.getTurn(g.turn);
@@ -990,6 +1002,7 @@ window.__ModuleLoader__.load({
         if (applyRef.current) applyRef.current();
       };
 
+      const anchorMissRef = useRef(null);
       const applyInner = () => {
         const root = foldRoot(sentinel.current);
         if (!root) {
@@ -1000,8 +1013,14 @@ window.__ModuleLoader__.load({
         const scrollBefore = root.scrollHeight;
         const list = latest.current || [];
         const live = new Set(list.map((g) => g.id));
+        // 组偶尔会短暂消失（宿主 nodes 抖动、虚拟滚动卸载），这时候立刻删锚点
+        // 下一步又重建 = 视觉上「反复出现消失」。给 3 次滞后期，真没了才删。
         for (const a of Array.from(root.querySelectorAll('[' + SM_ANCHOR_ATTR + ']'))) {
-          if (!live.has(a.getAttribute(SM_ANCHOR_ATTR) || '')) a.remove();
+          const aid = a.getAttribute(SM_ANCHOR_ATTR) || '';
+          if (live.has(aid)) { anchorMiss.delete(aid); continue; }
+          const miss = (anchorMiss.get(aid) || 0) + 1;
+          anchorMiss.set(aid, miss);
+          if (miss >= 3) { a.remove(); anchorMiss.delete(aid); }
         }
         // 不再「先全摘再全挂」：那样每 80ms 让所有原行在 display:none 之间来回切一次，
         // 展开态下看着就是一整片闪。改成记 want，最后只摘掉不再需要的。
@@ -1010,6 +1029,7 @@ window.__ModuleLoader__.load({
         // 否则流式期间每 80ms 的 apply 都会把 scrollTop 重设一遍，
         // 视口被反复顶走——主人 2026-12-01 报的「漂移」就是这个。
         let foldedChanged = false;
+        const anchorMiss = anchorMissRef.current || (anchorMissRef.current = new Map());
         const open = openRef.current || [];
         let hit = 0;
         // 按快照里算出的 keys 逐行折叠（照喵记忆的 applyFoldState），

@@ -484,6 +484,16 @@ test('组内 key 只增不减（否则行会在条内外来回切，页面上下
   contains(CLIENT_SRC, 'if (prevOwned) for (const k of prevOwned)', '粘性要常驻，不能只在 running 时生效');
 });
 
+test('轮次号有缓存，组不会因为 turnOf 抖动而闪（反复出现消失）', () => {
+  contains(CLIENT_SRC, 'const turnCache = new Map()', '缺少轮次缓存');
+  contains(CLIENT_SRC, 'const remembered = turnCache.get(key)', '没读缓存');
+});
+
+test('锚点删除有滞后期，短暂消失不立刻删', () => {
+  contains(CLIENT_SRC, 'anchorMiss', '缺少缺失计数');
+  contains(CLIENT_SRC, 'if (miss >= 3)', '滞后期被去掉');
+});
+
 test('锚点只在创建时落位，之后不搬（搬动 = 横条上下漂移）', () => {
   notContains(CLIENT_SRC, 'anchor.nextElementSibling !== first', '锚点又每轮校正位置了');
 });
