@@ -640,7 +640,7 @@ window.__ModuleLoader__.load({
 [${SM_ANCHOR_ATTR}][data-open="true"]>button{background:rgba(127,127,127,.12);
  border-color:rgba(127,127,127,.22)}
 [${SM_ANCHOR_ATTR}][data-open="true"]>button::before{opacity:1}
-[${SM_ANCHOR_ATTR}]>[${SM_BODY_ATTR}]{display:none;width:100%;box-sizing:border-box;
+[${SM_ANCHOR_ATTR}]>[${SM_BODY_ATTR}]{display:none;transition:height .12s ease;width:100%;box-sizing:border-box;
  margin:4px 0 8px;padding:10px 14px;
  max-height:70vh;overflow-y:auto;background:rgba(127,127,127,.05);
  border:1px solid rgba(127,127,127,.12);border-radius:12px}
@@ -891,28 +891,96 @@ window.__ModuleLoader__.load({
     const foldBodySigs = new WeakMap();
 
     /** 静态快照整轮：把每行原样克隆进展开区（照喵记忆 fillBody），不搬事件、不动原行。 */
-    function fillFoldBody(body, rows) {
-      body.replaceChildren();
-      for (const row of rows) {
-        const clone = row.cloneNode(true);
-        // 克隆体去掉折叠标记与流锚点属性，否则会被当成原始行二次匹配、越折越深。
-        clone.removeAttribute(SM_FOLD_ATTR);
-        clone.removeAttribute('data-chat-flow-key');
-        clone.removeAttribute('data-chat-anchor-key');
-        clone.removeAttribute('data-chat-flow-kind');
-        for (const el of Array.from(clone.querySelectorAll('[data-chat-call-id]'))) {
-          const host = el.parentElement;
-          if (host && host !== clone) host.remove();
-          else el.remove();
-        }
-        body.appendChild(clone);
+    // 单行的克隆：去掉折叠标记与流锚点属性，否则会被当成原始行二次匹配、越折越深。
+    function cloneFoldRow(row) {
+      const clone = row.cloneNode(true);
+      clone.removeAttribute(SM_FOLD_ATTR);
+      clone.removeAttribute('data-chat-flow-key');
+      clone.removeAttribute('data-chat-anchor-key');
+      clone.removeAttribute('data-chat-flow-kind');
+      for (const el of Array.from(clone.querySelectorAll('[data-chat-call-id]'))) {
+        const host = el.parentElement;
+        if (host && host !== clone) host.remove();
+        else el.remove();
       }
-      if (!body.childElementCount) {
+      return clone;
+    }
+
+    // body -> Map<key, { el, sig }>：展开区按行缓存，key 与内容都没变的行直接复用。
+    // 早先是 replaceChildren 整块重建 —— 展开态碰上模型流式输出，每 80ms 塌一次再撑起来，
+    // 整页跟着上下抽，主人报的「页面一直抖动」就是它。
+    const foldRowCache = new WeakMap();
+
+    function rowSigOf(row, node) {
+      return String(row.textContent || '') + '\u0002' + String((node && node.text) || '').slice(0, 32);
+    }
+
+    function fillFoldBody(body, rows, keys, nodes) {
+      let cache = foldRowCache.get(body);
+      if (!cache) { cache = new Map(); foldRowCache.set(body, cache); }
+      const wanted = new Set();
+      const order = [];
+      for (let i = 0; i < rows.length; i += 1) {
+        const key = String((keys && keys[i]) || ('#' + i));
+        wanted.add(key);
+        const sig = rowSigOf(rows[i], nodes && nodes[key]);
+        let hit = cache.get(key);
+        if (!hit || hit.sig !== sig) {
+          const el = cloneFoldRow(rows[i]);
+          if (hit && hit.el.parentElement === body) body.replaceChild(el, hit.el);
+          hit = { el, sig };
+          cache.set(key, hit);
+        }
+        order.push(hit.el);
+      }
+      for (const [key, hit] of Array.from(cache)) {
+        if (wanted.has(key)) continue;
+        if (hit.el.parentElement === body) hit.el.remove();
+        cache.delete(key);
+      }
+      // appendChild 对已在体内的节点只是移动、不重建，所以这一步不会引起重绘级抖动。
+      for (const el of order) {
+        if (el.parentElement !== body || el !== body.lastElementChild) body.appendChild(el);
+      }
+      // 有内容了就把「暂未加载」提示撤掉（它不在缓存里，得单独收）
+      if (order.length) {
+        for (const h of Array.from(body.querySelectorAll('[data-sm-hint]'))) h.remove();
+      }
+      const empty = !body.childElementCount;
+      const hasHint = !!body.querySelector('[data-sm-hint]');
+      if (empty && !hasHint) {
         const hint = document.createElement('div');
+        hint.setAttribute('data-sm-hint', 'true');
         hint.textContent = '该轮正文暂未加载（虚拟滚动下尚未挂载）——滚动到该轮位置后会自动填充';
         hint.style.cssText = 'color:var(--dsw-alias-label-secondary,inherit);font-size:12px';
         body.appendChild(hint);
       }
+    }
+
+    // 展开态高度只长不塌：内容一变先塌成 0 再撑起来，页面就会抽一下。
+    // 只允许「长高到 70vh」，此后内容继续增长在 body 内部滚动，外框一动不动。
+    function lockBodyHeight(body) {
+      const cap = Math.round((window.innerHeight || 800) * 0.7);
+      const cur = Math.min(cap, body.scrollHeight || 0);
+      const locked = Number(body.getAttribute('data-lock-h') || 0);
+      if (cur <= locked) return;
+      // 增长限速：流式输出每 80ms 就会把内容推长一点，不加闸的话整块高度 3 秒涨 30 次，
+      // 看着像在喘气。300ms 内只允许涨一次，最后一次会因为内容停下而被追平。
+      const at = Number(body.getAttribute('data-lock-at') || 0);
+      const now = Date.now();
+      if (at && now - at < 300) return;
+      body.setAttribute('data-lock-at', String(now));
+      body.setAttribute('data-lock-h', String(cur));
+      body.style.height = cur + 'px';
+      body.style.maxHeight = cap + 'px';
+    }
+
+    function unlockBodyHeight(body) {
+      if (!body.hasAttribute('data-lock-h')) return;
+      body.removeAttribute('data-lock-h');
+      body.removeAttribute('data-lock-at');
+      body.style.height = '';
+      body.style.maxHeight = '';
     }
 
     function sigOfRows(rows, nodes, keyOrder) {
@@ -956,6 +1024,8 @@ window.__ModuleLoader__.load({
           foldBodySigs.delete(body);
           body.replaceChildren();
         }
+        foldRowCache.delete(body);
+        unlockBodyHeight(body);
       } else {
         // 锚点那行本身是宿主画的「收到执行请求」，折叠条已经代表它了；
         // 克隆进展开区只会重复一遍，剔掉。
@@ -967,9 +1037,10 @@ window.__ModuleLoader__.load({
         }
         const sig = sigOfRows(bodyRows, g.nodes, bodyKeys);
         if (foldBodySigs.get(body) !== sig) {
-          fillFoldBody(body, bodyRows);
+          fillFoldBody(body, bodyRows, bodyKeys, g.nodes);
           foldBodySigs.set(body, sig);
         }
+        lockBodyHeight(body);
       }
     }
 
