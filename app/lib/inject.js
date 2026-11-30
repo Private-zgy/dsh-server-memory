@@ -77,6 +77,36 @@ export function hasLiveSnapshot(session) {
   return false;
 }
 
+/**
+ * 通用版：任意一个本插件投递的 form，是否还活在这一轮的 model 可见面上。
+ * 快照（snapshot）只是它的一种特例 —— 回放（replay）栽的是同一个跟头：
+ * pre-step 的 messages 只有本步新输入，看不到历史，于是每步都判成「已看不见」
+ * 而重新注入一遍（2026-11-30 实测 2 分钟注了 14 次，每次 389 token）。
+ */
+export function hasLiveForm(session, form, headText = '') {
+  try {
+    const view = session?.surface ?? session;
+    const nodes = view?.nodes;
+    if (!Array.isArray(nodes)) return false;
+    const live = new Set(nodes.map(Number));
+    const events = typeof session?.ownEvents === 'function' ? session.ownEvents() : (session?.events ?? []);
+    const list = Array.isArray(events) ? events : [];
+    const base = Number(session?.inheritedEventCount ?? 0);
+    for (let i = 0; i < list.length; i += 1) {
+      const e = list[i];
+      if (e?.type !== 'user/message') continue;
+      const msg = e?.data;
+      const src = msg?.source;
+      const bySrc = src?.kind === SNAPSHOT_KIND && src?.form === form;
+      const byText = !bySrc && Boolean(headText) && textOf(msg).includes(headText);
+      if (!bySrc && !byText) continue;
+      const seq = Number.isFinite(Number(e?.seq)) ? Number(e.seq) : base + i;
+      if (live.has(seq)) return true;
+    }
+  } catch { /* 取不到就当没有 */ }
+  return false;
+}
+
 function short(s, n = 42) {
   const t = String(s ?? '').replace(/\s+/g, ' ').trim();
   return t.length > n ? `${t.slice(0, n - 1)}…` : t;

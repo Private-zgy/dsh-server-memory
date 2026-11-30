@@ -10,6 +10,7 @@ import { findSection } from './agents.js';
 import {
   buildSnapshot, buildRecallText, buildReplayText, hasLiveSnapshot, hasSnapshot, latestUserText, recallMessage, replayMessage,
   recentText, snapDiag, snapshotMessage, spliceSnapshot, textOf,
+  hasLiveForm,
 } from './inject.js';
 import { runDream, logDream } from './dream.js';
 import { assertClean, redactText, guardSummary, scanText } from './guard.js';
@@ -1244,9 +1245,13 @@ export function apply(ctx, rawConfig = {}) {
       // 注意：appendMsg 只把消息塞进「这一步」的输入，不落盘，客户端根本看不到，
       // 折叠条也就永远不出现。手动触发（force）走 followup，跟 turn-stopping 那条路一样
       // 开一个新轮次，消息才会变成会话里的一行。
-      if (forced && agent && typeof agent.followup === 'function') {
-        agent.followup(reflectTaskMessage(text, createUserMessage));
-        if (cfg.log) console.log('[server-memory] 手动触发反思：已排反思 turn');
+      // 手动触发不能在 pre-step 里 followup：宿主只在 turn-stopping 阶段受理 followup，
+      // pre-step 里调是静默失败的（2026-11-30 实测：日志打了「已排反思 turn」，
+      // 会话里却连一条 reflect-task 都没落盘）。改成把正文挂到模块级标记上，
+      // 等本轮的 turn-stopping 走跟自动反思完全相同的落盘路径。
+      if (forced) {
+        pendingReflect = text;
+        if (cfg.log) console.log('[server-memory] 手动触发反思：等本轮结束落盘');
         return decision;
       }
       if (cfg.log) console.log(`[server-memory] 注入记忆反思提示（距上次 ${Math.round((gap || 0) / 3600e3)}h）`);
@@ -1256,6 +1261,9 @@ export function apply(ctx, rawConfig = {}) {
       return decision;
     }
   }
+
+  // 手动触发（面板「立即反思一次」）的正文暂存：pre-step 里写、turn-stopping 里用。
+  let pendingReflect = '';
 
   ctx.on('agent/pre-step', async (payload, next) => {
     refreshCfg();
@@ -1351,7 +1359,11 @@ export function apply(ctx, rawConfig = {}) {
       if (cfg.recall.injectEnabled && cfg.recall.replayEnabled !== false) {
         const sidRep = agent.session?.header?.id ?? '';
         const wrote = writtenOf(cfg, sidRep);
-        if (wrote.length) {
+        // 和快照同款坑：pre-step 的 messages 只有本步新输入，hay 里永远看不到历史，
+        // 于是每步都判成「已看不见」而重注入一次（2026-11-30 实测 2 分钟 14 次）。
+        // 真正的判据是「model 可见面上还有没有一条 replay」。
+        const replayOnSurface = hasLiveForm(agent.session, 'replay', '▸ 记忆回放（');
+        if (wrote.length && !replayOnSurface) {
           const hay = (out.messages ?? incoming).map(textOf).join('\n');
           const gone = wrote.filter((e) => !hay.includes(String(e.id).slice(0, 8)));
           const rows = gone.slice(-Number(cfg.recall.replayMax ?? 3))
@@ -1598,6 +1610,18 @@ export function apply(ctx, rawConfig = {}) {
       refreshCfg();
       const agent = payload?.agent;
       if (!agent) return;
+      // 手动触发的正文优先：它是主人按的按钮，不该被冷却/阈值挡掉。
+      if (pendingReflect) {
+        const text = pendingReflect;
+        pendingReflect = '';
+        const msg = reflectTaskMessage(text, createUserMessage);
+        if (msg && typeof agent.followup === 'function') {
+          agent.followup(msg);
+          writeState(statePathOf(cfg), { ...readState(statePathOf(cfg)), lastReflectAt: Date.now(), lastReflectTurn: Number(payload?.turn) || 0 });
+          if (cfg.log) console.log('[server-memory] 手动触发反思：已落盘，折叠条随本轮出现');
+        }
+        return;
+      }
       const key = agent.id ?? agent.session?.header?.id ?? 'unknown';
       const events = typeof agent.session?.ownEvents === 'function' ? agent.session.ownEvents() : (agent.session?.events ?? []);
       const scan = scanTurnEvents(Array.isArray(events) ? events : []);
