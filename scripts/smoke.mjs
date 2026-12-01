@@ -12,7 +12,7 @@
 import { existsSync, copyFileSync, readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { test, group, assert, eq, contains, notContains, tempDir, done } from './lib/harness.mjs';
+import { test, group, assert, eq, near, contains, notContains, tempDir, done } from './lib/harness.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, '..');
@@ -313,6 +313,35 @@ test('配置默认值：分数门槛 5 + 核心词闸 2 / 要点模式 on / 反�
 // 2026-12-01：主人报「好多轮次都没有消息被召回，插件是不是失效了」。
 // 根因是 core 选取按 IDF 降序，长问句被罕见 bigram 占满，coreHits 恒 0。
 // 以下四条把这条链锁死，别再退回去。
+group('会话作用域')
+test('同会话加权、跨会话打折、没来源的中性', () => {
+  const ranked = [
+    { row: { source_session: 'S1' }, score: 10 },
+    { row: { source_session: 'S2' }, score: 10 },
+    { row: { source_session: null }, score: 10 },
+  ];
+  idx.applySessionScope(ranked, 'S1', {});
+  const by = (s2) => ranked.find((h) => String(h.row.source_session ?? '') === s2);
+  eq(ranked[0].row.source_session, 'S1', '同会话应排第一');
+  near(by('S1').score, 11.5, 0.001, '同会话 ×1.15');
+  near(by('').score, 10, 0.001, '没来源的中性不打折');
+  near(by('S2').score, 5.5, 0.001, '跨会话 ×0.55');
+});
+test('sessionScope=false 时完全不干预', () => {
+  const ranked = [{ row: { source_session: 'S2' }, score: 10 }];
+  idx.applySessionScope(ranked, 'S1', { sessionScope: false });
+  near(ranked[0].score, 10, 0.001, '关闭后分数不变');
+});
+test('当前会话 id 为空时不干预（拿不到会话就不乱打折）', () => {
+  const ranked = [{ row: { source_session: 'S2' }, score: 10 }];
+  idx.applySessionScope(ranked, '', {});
+  near(ranked[0].score, 10, 0.001, '空 sid 原样返回');
+});
+test('新会话首轮不召回是默认配置', () => {
+  contains(INDEX_SRC, 'skipFirstTurn: raw.recall?.skipFirstTurn ?? true', '默认开');
+  contains(INDEX_SRC, '新会话第一轮，跳过召回', '有日志');
+});
+
 group('召回核心词');
 const coreRows = hasReal ? store.allActive() : [];
 

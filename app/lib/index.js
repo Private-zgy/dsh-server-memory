@@ -432,6 +432,28 @@ function docTokens(text) {
 // ------------------------------------------------------------- scoring
 
 /** 打分：IDF 加权命中 + 覆盖度 + 重要度 + 时间衰减。门槛全部可配。 */
+/**
+ * 会话作用域：同会话写的条目加权、别的会话乘折扣（不清零 —— 长期事实仍要跨会话用）。
+ * 主人 2026-12-01 09:47 报「新开会话召回的是别的会话的内容，会让我混乱」。
+ * 抽成独立函数是为了能单测（原来内联在注入段里，冒烟只能看结构）。
+ */
+export function applySessionScope(ranked, curSid, recallCfg = {}) {
+  if (recallCfg.sessionScope === false) return ranked;
+  const sid = String(curSid ?? '');
+  if (!sid || !Array.isArray(ranked) || !ranked.length) return ranked;
+  const cross = Number(recallCfg.crossSessionFactor ?? 0.55);
+  const same = Number(recallCfg.sameSessionFactor ?? 1.15);
+  for (const h of ranked) {
+    const src = String((h.row && h.row.source_session) ?? '');
+    // 没记来源的（老条目、手写常驻）当作中性，不打折
+    if (!src) { h.sessionFactor = 1; continue; }
+    h.sessionFactor = src === sid ? same : cross;
+    h.score *= h.sessionFactor;
+  }
+  ranked.sort((a, b) => b.score - a.score);
+  return ranked;
+}
+
 export function rank(rows, query, opts = {}) {
   const q = [...queryTokens(query)];
   if (q.length === 0 || rows.length === 0) return [];
@@ -1365,21 +1387,7 @@ export function apply(ctx, rawConfig = {}) {
           // 库里的过程细节（这次改了什么、踩了什么坑）对新会话只是噪音，
           // 所以同会话的加权、跨会话的乘一个折扣；折扣而不是清零，是因为
           // 长期事实和偏好本来就该跨会话用。
-          if (cfg.recall.sessionScope !== false) {
-            const curSid = String(agent.session?.header?.id ?? '');
-            const cross = Number(cfg.recall.crossSessionFactor ?? 0.55);
-            const same = Number(cfg.recall.sameSessionFactor ?? 1.15);
-            if (curSid) {
-              for (const h of ranked) {
-                const src = String(h.row.source_session ?? '');
-                // 没记来源的（老条目、手写常驻）当作中性，不打折
-                if (!src) { h.sessionFactor = 1; continue; }
-                h.sessionFactor = src === curSid ? same : cross;
-                h.score *= h.sessionFactor;
-              }
-              ranked.sort((a, b) => b.score - a.score);
-            }
-          }
+          applySessionScope(ranked, String(agent.session?.header?.id ?? ''), cfg.recall);
           // 核心词闸要随问句长度自适应：短问句（「还是会闪烁」）有效词总共就一两个，
           // 硬要命中 2 个等于把短问句全判死 —— 主人 00:48 那句一条都没召回就是这个。
           // 长问句仍要求 2 个，挡住「蹭一个泛词就进来」的噪声。
