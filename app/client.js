@@ -678,7 +678,11 @@ window.__ModuleLoader__.load({
           if (prev) {
             if (prev.anchor.form === 'recall' && item.form !== 'recall') prev.anchor = item;
           } else {
-            byTurn.set(mapKey, { id: key, form: item.form, turn: t, anchor: item, keys: [] });
+            // 组 id 必须稳定 —— 用 `${轮次}:${形态}`（照喵记忆），不能用首行 key。
+            // key 里含消息 id：宿主把流式占位行换成 tool-call 行时 key 就变了，
+            // 组 id 一变，锚点被删了重建（闪），openRef 里记的展开状态也认不回来
+            // （主人 2026-12-01 09:19 报的「不能展开了」就是它）。
+            byTurn.set(mapKey, { id: mapKey, form: item.form, turn: t, anchor: item, keys: [] });
           }
         }
         // 快照、召回这些即时注入不接管：主人要求它们保持宿主的默认样子。
@@ -970,9 +974,12 @@ window.__ModuleLoader__.load({
         // 克隆进展开区只会重复一遍，剔掉。
         let bodyRows = rows;
         let bodyKeys = keyOrder;
-        if (keyOrder.length > 1 && keyOrder[0] === g.id) {
-          bodyRows = rows.slice(1);
-          bodyKeys = keyOrder.slice(1);
+        // 锚点那条注入消息本身不重复放进展开区（它现在由折叠条代表）。
+        // 组 id 改成 `${turn}:${form}` 之后不能再用 `keyOrder[0] === g.id` 判，
+        // 直接比锚点的 key。
+        if (bodyRows.length > 1 && keyOrder.length > 1 && g.anchor && keyOrder[0] === g.anchor.key) {
+          bodyRows = bodyRows.slice(1);
+          bodyKeys = bodyKeys.slice(1);
         }
         const sig = sigOfRows(bodyRows, g.nodes, bodyKeys);
         if (foldBodySigs.get(body) !== sig) {
@@ -985,6 +992,12 @@ window.__ModuleLoader__.load({
 
     let foldDiagTail = '';
 
+    /** groupId 集合：哪些折叠条是展开的。模块级，组件重挂不丢。 */
+    const openGroups = new Set();
+    /** 最近一次渲染出来的 apply。组件若被插槽重挂，旧闭包里的 applyRef 会失效，
+     *  点旧按钮就调不到新的 apply（表现为「点了没反应」）。模块级变量永远指向最新的。 */
+    let liveApply = null;
+
     function MemoryFoldDock(props) {
       const useChat = props && props.useChat;
       const snap = typeof useChat === 'function' ? useChat((s) => s) : undefined;
@@ -992,7 +1005,9 @@ window.__ModuleLoader__.load({
       const sentinel = useRef(null);
       const latest = useRef(groups);
       latest.current = groups;
-      const openRef = useRef([]);
+      // 展开状态放模块级：组件万一被插槽重建，useRef 会被重置成 []，
+      // 表现为「点了没反应 / 展开又自己收起」。group id 是 `${turn}:${form}`，稳定。
+      const openRef = { current: openGroups };
       /** groupId → 该组当前占住的行 key 集合（只增不减，见 applyInner）。 */
       const ownedRef = useRef(new Map());
       const diagRef = useRef('');
@@ -1000,10 +1015,10 @@ window.__ModuleLoader__.load({
       const applyRef = useRef(null);
 
       const toggle = (id) => {
-        const cur = openRef.current || [];
-        openRef.current = cur.indexOf(id) === -1 ? cur.concat([id]) : cur.filter((x) => x !== id);
+        if (openGroups.has(id)) openGroups.delete(id); else openGroups.add(id);
         bump((n) => n + 1);
-        if (applyRef.current) applyRef.current();
+        const fn = liveApply || applyRef.current;
+        if (fn) fn();
       };
 
       const anchorMissRef = useRef(null);
@@ -1018,6 +1033,9 @@ window.__ModuleLoader__.load({
         const scrollBefore = root.scrollHeight;
         const list = latest.current || [];
         const live = new Set(list.map((g) => g.id));
+        const anchorMiss = anchorMissRef.current || (anchorMissRef.current = new Map());
+        const rowMiss = rowMissRef.current || (rowMissRef.current = new Map());
+        const open = Array.from(openGroups);
         // 组偶尔会短暂消失（宿主 nodes 抖动、虚拟滚动卸载），这时候立刻删锚点
         // 下一步又重建 = 视觉上「反复出现消失」。给 3 次滞后期，真没了才删。
         for (const a of Array.from(root.querySelectorAll('[' + SM_ANCHOR_ATTR + ']'))) {
@@ -1034,9 +1052,14 @@ window.__ModuleLoader__.load({
         // 否则流式期间每 80ms 的 apply 都会把 scrollTop 重设一遍，
         // 视口被反复顶走——主人 2026-12-01 报的「漂移」就是这个。
         let foldedChanged = false;
-        const anchorMiss = anchorMissRef.current || (anchorMissRef.current = new Map());
-        const rowMiss = rowMissRef.current || (rowMissRef.current = new Map());
-        const open = openRef.current || [];
+        // 清理上一版留下的污染：**只**针对「内部还套着 flow 行的容器」。
+        // 注意宿主的 data-chat-turn 打在每一行上（122 行全带），不能按属性有无判容器，
+        // 否则这里会把刚折叠好的行又全放开（2026-12-01 09:23 踩过）。
+        for (const box of Array.from(root.querySelectorAll('[data-chat-turn][' + SM_FOLD_ATTR + ']'))) {
+          if (!box.querySelector('[data-chat-flow-key]')) continue;
+          box.removeAttribute(SM_FOLD_ATTR);
+          foldedChanged = true;
+        }
         let hit = 0;
         // 按快照里算出的 keys 逐行折叠（照喵记忆的 applyFoldState），
         // 不用 DOM 顺序猜段：段的边界已经由 turn + 起始行决定了。
@@ -1085,10 +1108,14 @@ window.__ModuleLoader__.load({
           // 「收到执行请求」占位行换成了 tool-call 行，key 跟着变，或整行被虚拟滚动
           // 卸掉）就退到「这一轮的行」。少了这一级，锚点会先被藏再被建 —— 主人
           // 2026-12-01 09:09 报的闪烁就是这条路径。
+          // 第三级回退，照喵记忆的 foldAnchorRow：key 全匹配不上就退到「这一轮的行」。
+          // 宿主的 data-chat-turn 打在**每一行**上（实测 122 行全带），所以这里
+          // 直接取该轮的行；但要排除两种情况：展开体里的克隆行、内部还套着
+          // 别的 flow 行的容器（后者一藏会把整轮吞掉，09:19 踩过）。
           if (!rows.length && typeof g.turn === 'number') {
-            const turnRow = Array.from(root.querySelectorAll('[data-chat-turn="' + g.turn + '"]'))
-              .find((r) => !r.closest('[data-sm-body]'));
-            if (turnRow) rows.push(turnRow);
+            const cand = Array.from(root.querySelectorAll('[data-chat-turn="' + g.turn + '"]'))
+              .find((el) => !el.closest('[data-sm-body]') && !el.querySelector('[data-chat-flow-key]'));
+            if (cand) rows.push(cand);
           }
           if (!rows.length) {
             // 这一轮的行暂时找不到（虚拟滚动卸载 / 流式期间 key 还没挂上）。
@@ -1110,6 +1137,8 @@ window.__ModuleLoader__.load({
           // 照喵记忆：原行始终藏起来，展开靠克隆体——不是「展开就把原行放出来」。
           // 否则展开时宿主那些 turn 内工具卡片会把整页撑开，跟折叠条抢戏。
           for (const r of rows) {
+            // 只跳过「内部套着别的 flow 行」的容器；普通行自己也可能带 data-chat-turn。
+            if (r.querySelector('[data-chat-flow-key]')) continue;
             wantRows.add(r);
             if (r.getAttribute(SM_FOLD_ATTR) !== 'true') { r.setAttribute(SM_FOLD_ATTR, 'true'); foldedChanged = true; }
           }
@@ -1173,7 +1202,7 @@ window.__ModuleLoader__.load({
         applying = true;
         try { applyInner() } catch (err) {
           console.warn('[server-memory] fold failed', err);
-          try { document.documentElement.setAttribute('data-sm-diag', 'ERR ' + String(err && err.message || err).slice(0, 160)); } catch (_) { /* ignore */ }
+          try { document.documentElement.setAttribute('data-sm-err', String(err && err.stack || err).slice(0, 400)); } catch (_) { /* ignore */ }
         }
         try { document.documentElement.setAttribute('data-sm-diag', 'diag=' + foldDiag + ' hit=' + lastHit + ' tail=' + String(foldDiagTail || '').slice(0, 120)); } catch (_) { /* ignore */ }
         // MutationObserver 的回调是微任务，apply 同步结束时会话还没跑，
@@ -1182,6 +1211,7 @@ window.__ModuleLoader__.load({
         applying = false;
       };
       applyRef.current = apply;
+      liveApply = apply;
 
       useEffect(() => {
         ensureFoldCss();
