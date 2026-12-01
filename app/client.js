@@ -696,15 +696,21 @@ window.__ModuleLoader__.load({
         let turnKeys = keys.filter((k) => {
           const n = get(k);
           if (n === undefined) return false;
+          // 只用缓存、不写缓存：这里会扫到 recall/snapshot 这些非反思 key，
+          // 一旦写进 turnCache，下一轮它们就有 turn 了 → 被当成反思组建组 → 折叠条
+          // 落到召回那种即时注入上（主人 09:44 截图里那条「记忆召回」就是它）。
           const tk = turnCache.has(k) ? turnCache.get(k) : turnOf(n);
-          if (typeof tk === 'number' && !turnCache.has(k)) turnCache.set(k, tk);
           return tk === g.turn;
         });
         if (!turnKeys.length && chat.locations && typeof chat.locations.getTurn === 'function') {
           const fromLoc = chat.locations.getTurn(g.turn);
           if (Array.isArray(fromLoc)) turnKeys = fromLoc.slice();
         }
-        const startIdx = turnKeys.indexOf(g.id);
+        // ⚠️ 组 id 是 `${turn}:${form}`，**不是** node key。早先这里写 indexOf(g.id)，
+        // 改成稳定 id 之后它永远是 -1 → 下面的 slice 不生效 → g.keys 变成整轮，
+        // 折叠条一藏就把整轮的思考/工具/回答全吞了（主人 2026-12-01 09:44 的截图）。
+        const anchorKey = (g.anchor && g.anchor.key) || g.id;
+        const startIdx = turnKeys.indexOf(anchorKey);
         const ownsTurn = startIdx === 0;
         g.keys = (startIdx === -1 ? turnKeys : turnKeys.slice(startIdx)).filter((k) => {
           const n = get(k);
@@ -715,9 +721,9 @@ window.__ModuleLoader__.load({
           if (k2 === 'turn-tail' && !ownsTurn) return false;
           return true;
         });
-        if (!g.keys.length) g.keys = [g.id];
-        if (g.keys.indexOf(g.id) === -1) g.keys.unshift(g.id);
-        if (g.keys.length > 60) g.keys = [g.id];
+        if (!g.keys.length) g.keys = [anchorKey];
+        if (g.keys.indexOf(anchorKey) === -1) g.keys.unshift(anchorKey);
+        if (g.keys.length > 60) g.keys = [anchorKey];
         const acc = { wrote: 0, updated: 0 };
         const seen = new Set();
         let running = false;
