@@ -93,6 +93,14 @@ function configOf(raw = {}) {
       replayEnabled: raw.recall?.replayEnabled ?? true,
       replayMax: Number(raw.recall?.replayMax ?? 3),
       crossProjectFactor: Number(raw.recall?.crossProjectFactor ?? 0.45),
+      // 会话作用域：同会话写的条目加权、别的会话的乘折扣（不清零，长期事实仍要跨会话用）。
+      // 主人 2026-12-01 09:47 报「新开会话召回的是别的会话的内容」，就是这条没接。
+      sessionScope: raw.recall?.sessionScope ?? true,
+      sameSessionFactor: Number(raw.recall?.sameSessionFactor ?? 1.15),
+      crossSessionFactor: Number(raw.recall?.crossSessionFactor ?? 0.55),
+      // 新会话头一轮不召回：首轮只有一句开场白，召回出来的必然是别的会话的过程细节，
+      // 只会把模型带偏；从第二轮起再按正常流程召回。
+      skipFirstTurn: raw.recall?.skipFirstTurn ?? true,
       // 相对门槛：低于「本轮回合最高分 × 该比例」的条目一律不注入。
       // 绝对门槛挡不住「全都很低分但都过线」的情况，相对门槛才是防噪声注入的那道闸。
       injectRelCutoff: Number(raw.recall?.injectRelCutoff ?? 0.75),
@@ -1328,7 +1336,14 @@ export function apply(ctx, rawConfig = {}) {
       if (cfg.recall.injectEnabled) {
         const q = latestUserText(out.messages ?? incoming);
         const turnKey = `${agent.id ?? agent.session?.header?.id ?? 'unknown'}#${payload.turn ?? 0}`;
-        if (q.length >= 2 && lastRecallTurn.get(turnKey) !== 'done') {
+        // 新会话第一轮不召回：首轮只有一句开场白，召回来的必然是别的会话的过程细节，
+        // 主人 2026-12-01 09:47 说的「会让我混乱」就是这个。第二轮起恢复正常。
+        // 只认轮次号：turn 从 0 开始，后续是 1/2/3…；不要用「有没有快照」判断，
+        // 因为快照就在本函数前面几步刚注入，永远判成「不是首轮」。
+        const firstTurn = Number(payload.turn ?? 0) === 0;
+        if (cfg.recall.skipFirstTurn && firstTurn) {
+          if (cfg.log) console.log('[server-memory] 新会话第一轮，跳过召回');
+        } else if (q.length >= 2 && lastRecallTurn.get(turnKey) !== 'done') {
           lastRecallTurn.set(turnKey, 'done');
           const ranked = rank(liveStore.allActive(), q, cfg.recall);
           const curProject = cfg.recall.projectScope === false ? null : projectOfWorkspace(liveStore, live.workspace, q);
@@ -1344,6 +1359,26 @@ export function apply(ctx, rawConfig = {}) {
               h.score *= h.scopeFactor;
             }
             ranked.sort((a, b) => b.score - a.score);
+          }
+          // 会话作用域：每条记忆都记着 source_session（写入时那个会话的 id）。
+          // 主人 2026-12-01 09:47 报「新开会话召回的是别的会话的内容，会让我混乱」——
+          // 库里的过程细节（这次改了什么、踩了什么坑）对新会话只是噪音，
+          // 所以同会话的加权、跨会话的乘一个折扣；折扣而不是清零，是因为
+          // 长期事实和偏好本来就该跨会话用。
+          if (cfg.recall.sessionScope !== false) {
+            const curSid = String(agent.session?.header?.id ?? '');
+            const cross = Number(cfg.recall.crossSessionFactor ?? 0.55);
+            const same = Number(cfg.recall.sameSessionFactor ?? 1.15);
+            if (curSid) {
+              for (const h of ranked) {
+                const src = String(h.row.source_session ?? '');
+                // 没记来源的（老条目、手写常驻）当作中性，不打折
+                if (!src) { h.sessionFactor = 1; continue; }
+                h.sessionFactor = src === curSid ? same : cross;
+                h.score *= h.sessionFactor;
+              }
+              ranked.sort((a, b) => b.score - a.score);
+            }
           }
           // 核心词闸要随问句长度自适应：短问句（「还是会闪烁」）有效词总共就一两个，
           // 硬要命中 2 个等于把短问句全判死 —— 主人 00:48 那句一条都没召回就是这个。
