@@ -829,7 +829,20 @@ window.__ModuleLoader__.load({
 
     /** 静态快照整轮：把每行原样克隆进展开区（照喵记忆 fillBody），不搬事件、不动原行。 */
     // 单行的克隆：去掉折叠标记与流锚点属性，否则会被当成原始行二次匹配、越折越深。
+    // 宿主在工具调用前会先渲染一行「收到执行请求」的占位（工具结果回来后又换成
+    // 真正的 tool-call 行）。喵记忆的展开体里看不到它 —— 它对这类占位行整块跳过。
+    // 主人 2026-12-01 09:37 点名要这个效果，所以这里按正文认掉它。
+    // 注意：只在「整行就这一句话」时剔，避免误伤正文里含这几个字的正常消息。
+    const EXEC_PLACEHOLDER_RE = /^(?:收到执行请求|Execution requested|执行请求已发送)/;
+    function isExecPlaceholder(row) {
+      const t = String(row.textContent || '').trim();
+      // 整行就是这一句（后面可能跟着时间戳，如「Execution requested09:30」），
+      // 所以用 startsWith 判定 + 长度上限，不敢用「等于」。
+      return t.length > 0 && t.length <= 40 && EXEC_PLACEHOLDER_RE.test(t);
+    }
+
     function cloneFoldRow(row) {
+      if (isExecPlaceholder(row)) return null;
       const clone = row.cloneNode(true);
       clone.removeAttribute(SM_FOLD_ATTR);
       clone.removeAttribute('data-chat-flow-key');
@@ -868,6 +881,13 @@ window.__ModuleLoader__.load({
         let hit = cache.get(key);
         if (!hit || hit.sig !== sig) {
           const el = cloneFoldRow(rows[i]);
+          if (!el) {
+            // 占位行整行不要：命中缓存就把旧的摘掉
+            if (hit && hit.el.parentElement === body) hit.el.remove();
+            cache.delete(key);
+            wanted.delete(key);
+            continue;
+          }
           if (hit && hit.el.parentElement === body) body.replaceChild(el, hit.el);
           hit = { el, sig };
           cache.set(key, hit);
@@ -1104,17 +1124,18 @@ window.__ModuleLoader__.load({
           }
           const seed = rowOfKey(root, g.id, g.anchor && g.anchor.text);
           if (seed && rows.indexOf(seed) === -1) rows.unshift(seed);
-          // 第三级回退，照喵记忆的 foldAnchorRow：key 全都匹配不上（宿主把流式的
-          // 「收到执行请求」占位行换成了 tool-call 行，key 跟着变，或整行被虚拟滚动
-          // 卸掉）就退到「这一轮的行」。少了这一级，锚点会先被藏再被建 —— 主人
-          // 2026-12-01 09:09 报的闪烁就是这条路径。
-          // 第三级回退，照喵记忆的 foldAnchorRow：key 全匹配不上就退到「这一轮的行」。
-          // 宿主的 data-chat-turn 打在**每一行**上（实测 122 行全带），所以这里
-          // 直接取该轮的行；但要排除两种情况：展开体里的克隆行、内部还套着
-          // 别的 flow 行的容器（后者一藏会把整轮吞掉，09:19 踩过）。
+          // 第三级回退：key 全匹配不上（宿主把流式的「收到执行请求」占位行换成了
+          // tool-call 行、key 跟着变，或整行被虚拟滚动卸掉）。
+          // ⚠️ 这一级**必须按正文认亲，不能按轮次号取「这一轮的第一行」**：
+          // 那第一行是轮首，一藏就把整轮的思考和发言全吞进去 —— 主人 2026-12-01
+          // 09:39 问「为什么把思考和发言全部包裹进去」就是踩了这条。喵记忆认的
+          // 也是 marker 文本（isMemoryPrompt），不是轮次号。
+          // 认不出就干脆不回退，交给下面的滞后期只藏不删（宁可不折，也不吞整轮）。
           if (!rows.length && typeof g.turn === 'number') {
+            const marker = g.form === 'dream' ? '▸ 记忆梦境' : '▸ 记忆反思';
             const cand = Array.from(root.querySelectorAll('[data-chat-turn="' + g.turn + '"]'))
-              .find((el) => !el.closest('[data-sm-body]') && !el.querySelector('[data-chat-flow-key]'));
+              .filter((el) => !el.closest('[data-sm-body]') && !el.querySelector('[data-chat-flow-key]'))
+              .find((el) => (el.textContent || '').includes(marker));
             if (cand) rows.push(cand);
           }
           if (!rows.length) {
