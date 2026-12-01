@@ -1046,7 +1046,21 @@ window.__ModuleLoader__.load({
         // 「一会出现在反思条内，一会出现在条外」就是它。所以这一轮还在跑的时候
         // 只允许往组里加行，等跑完（不再 running）才允许重算/收缩。
         const owned = ownedRef.current;
-        for (const id of Array.from(owned.keys())) if (!live.has(id)) owned.delete(id);
+        for (const id of Array.from(owned.keys())) {
+          if (live.has(id)) continue;
+          // 组真的没了（节点被压缩/会话变了）才把它占过的行放开；
+          // 只要组还在，就绝不摘 FOLDED_ATTR —— 摘了再挂回就是闪。
+          const gone = owned.get(id);
+          owned.delete(id);
+          for (const row of Array.from(root.querySelectorAll('[' + SM_FOLD_ATTR + ']'))) {
+            const raw = row.getAttribute('data-chat-flow-key') || '';
+            let keys = [raw];
+            if (raw.charAt(0) === '[') {
+              try { const arr = JSON.parse(raw); if (Array.isArray(arr)) keys = arr.map(String); } catch (_) { /* ignore */ }
+            }
+            if (keys.some((k) => gone.has(k))) { row.removeAttribute(SM_FOLD_ATTR); foldedChanged = true; }
+          }
+        }
         for (const g of list) {
           const prevOwned = owned.get(g.id);
           const keySet = new Set(g.keys);
@@ -1067,6 +1081,15 @@ window.__ModuleLoader__.load({
           }
           const seed = rowOfKey(root, g.id, g.anchor && g.anchor.text);
           if (seed && rows.indexOf(seed) === -1) rows.unshift(seed);
+          // 第三级回退，照喵记忆的 foldAnchorRow：key 全都匹配不上（宿主把流式的
+          // 「收到执行请求」占位行换成了 tool-call 行，key 跟着变，或整行被虚拟滚动
+          // 卸掉）就退到「这一轮的行」。少了这一级，锚点会先被藏再被建 —— 主人
+          // 2026-12-01 09:09 报的闪烁就是这条路径。
+          if (!rows.length && typeof g.turn === 'number') {
+            const turnRow = Array.from(root.querySelectorAll('[data-chat-turn="' + g.turn + '"]'))
+              .find((r) => !r.closest('[data-sm-body]'));
+            if (turnRow) rows.push(turnRow);
+          }
           if (!rows.length) {
             // 这一轮的行暂时找不到（虚拟滚动卸载 / 流式期间 key 还没挂上）。
             // 以前这里无条件 remove，于是「组还在、行一时找不到」就把横条删掉，
@@ -1123,7 +1146,8 @@ window.__ModuleLoader__.load({
           if (raw.charAt(0) === '[') {
             try { const arr = JSON.parse(raw); if (Array.isArray(arr)) keys = arr.map(String); } catch (_) { /* ignore */ }
           }
-          if (!keys.some((k) => allKeys.has(k))) { row.removeAttribute(SM_FOLD_ATTR); foldedChanged = true; }
+          void keys; // 照喵记忆：折叠属性只加不减。摘掉再挂上 = 行在 display:none 上来回切。
+          void allKeys;
         }
         void wantRows;
         // 照喵记忆：隐藏行让容器变矮时滚动区不重算 scrollHeight，用户贴底的话

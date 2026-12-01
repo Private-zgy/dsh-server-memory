@@ -533,7 +533,9 @@ test('锚点只在创建时落位，之后不搬（搬动 = 横条上下漂移�
 
 test('清理按 key 集合判定，不看元素引用（React 换节点后仍认得出来）', () => {
   contains(CLIENT_SRC, 'const allKeys = new Set()', '缺少 key 并集判定');
-  contains(CLIENT_SRC, 'if (!keys.some((k) => allKeys.has(k)))', '清理还在按元素引用判');
+  // 2026-12-01：收紧成「组还在就绝不摘 FOLDED_ATTR」，摘了再挂回就是闪。
+  contains(CLIENT_SRC, 'if (keys.some((k) => gone.has(k)))', '组消失时按 key 集合放开的逻辑没了');
+  contains(CLIENT_SRC, 'void keys; // 照喵记忆：折叠属性只加不减', '又变回「摘掉再挂上」了');
 });
 
 test('隐藏行导致变矮时把视口钉回底部（防滚动漂移）', () => {
