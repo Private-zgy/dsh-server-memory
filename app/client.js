@@ -840,11 +840,19 @@ window.__ModuleLoader__.load({
     // 主人 2026-12-01 09:37 点名要这个效果，所以这里按正文认掉它。
     // 注意：只在「整行就这一句话」时剔，避免误伤正文里含这几个字的正常消息。
     const EXEC_PLACEHOLDER_RE = /^(?:收到执行请求|Execution requested|执行请求已发送)/;
+    // 轮次边界行：下一轮开始时宿主会插一条「上下文注入 · time-context」。
+    // 流式期间 turnOf 还没写全，兜底会把这类行算进上一组，展开体里就冒出
+    // 「下一轮的开头」—— 主人 2026-12-01 09:57 问「反思不是在正文结束后吗，
+    // 怎么反思完了还继续思考、还都被包进条里」，就是这条串进来的。
+    const NEXT_TURN_MARK_RE = /^\s*(?:▸\s*)?上下文注入/;
     function isExecPlaceholder(row) {
       const t = String(row.textContent || '').trim();
       // 整行就是这一句（后面可能跟着时间戳，如「Execution requested09:30」），
       // 所以用 startsWith 判定 + 长度上限，不敢用「等于」。
-      return t.length > 0 && t.length <= 40 && EXEC_PLACEHOLDER_RE.test(t);
+      if (t.length > 0 && t.length <= 40 && EXEC_PLACEHOLDER_RE.test(t)) return true;
+      // 下一轮的注入行：只认开头 40 字，避免误伤正文里提到「上下文注入」的段落
+      if (NEXT_TURN_MARK_RE.test(t.slice(0, 40))) return true;
+      return false;
     }
 
     function cloneFoldRow(row) {
@@ -1130,6 +1138,7 @@ window.__ModuleLoader__.load({
           }
           const seed = rowOfKey(root, g.id, g.anchor && g.anchor.text);
           if (seed && rows.indexOf(seed) === -1) rows.unshift(seed);
+
           // 第三级回退：key 全匹配不上（宿主把流式的「收到执行请求」占位行换成了
           // tool-call 行、key 跟着变，或整行被虚拟滚动卸掉）。
           // ⚠️ 这一级**必须按正文认亲，不能按轮次号取「这一轮的第一行」**：
